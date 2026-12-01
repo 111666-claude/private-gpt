@@ -91,6 +91,39 @@ class SemanticSearchService:
         ]
         return prev_texts, next_text
 
+    def validate_artifacts(self, context_filter: ContextFilter) -> None:
+        """Verify the required indexes for the filtered artifacts are ready.
+
+        Raises an error if any of the artifacts in the filter is not usable in
+        the given collection, so a search never silently falls back to
+        unfiltered results.
+        """
+        if not context_filter.artifacts:
+            return
+        for artifact in context_filter.artifacts:
+            vector_artifact_index = VectorArtifactIndex(
+                collection=context_filter.collection,
+                artifact=artifact,
+                vector_store_component=self.vector_store_component,
+                node_store_component=self.node_store_component,
+                embedding_component=self.embedding_component,
+                ingest_component=self.ingest_component,
+                parse_component=self.parse_component,
+            )
+            vector_artifact_index.populated_or_error()
+
+    def expand_node(
+        self,
+        nodeWithScore: NodeWithScore,
+        collection: str,
+        token_limit: int | None = None,
+    ) -> tuple[list[str], list[str]]:
+        """Expand a retrieved node with its adjacent chunks for more context."""
+        final_token_limit = (
+            token_limit or self.llm_component.get_llm(None).metadata.context_window // 8
+        )
+        return self._expand_nodes(nodeWithScore, collection, final_token_limit)
+
     def retrieve_semantic_relevant(
         self,
         text: str,
@@ -107,18 +140,8 @@ class SemanticSearchService:
         collection = context_filter.collection
         # If artifacts are provided, verify the related required indexes are ready
         # or throw an error
-        if context_filter.artifacts and validate:
-            for artifact in context_filter.artifacts:
-                vector_artifact_index = VectorArtifactIndex(
-                    collection=collection,
-                    artifact=artifact,
-                    vector_store_component=self.vector_store_component,
-                    node_store_component=self.node_store_component,
-                    embedding_component=self.embedding_component,
-                    ingest_component=self.ingest_component,
-                    parse_component=self.parse_component,
-                )
-                vector_artifact_index.populated_or_error()
+        if validate:
+            self.validate_artifacts(context_filter)
 
         storage_context = StorageContext.from_defaults(
             vector_store=self.vector_store_component.vector_store(collection),

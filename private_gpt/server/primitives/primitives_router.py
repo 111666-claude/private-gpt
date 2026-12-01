@@ -31,7 +31,7 @@ SEARCH_REQUEST_EXAMPLES = cast(
             },
         },
         "keyword_search": {
-            "summary": "Keyword Search Example (Coming Soon)",
+            "summary": "Keyword Search Example",
             "value": {
                 "type": "keywords_search",
                 "keywords": ["sales", "Q3", "2023"],
@@ -40,7 +40,7 @@ SEARCH_REQUEST_EXAMPLES = cast(
             },
         },
         "hybrid_search": {
-            "summary": "Hybrid Search Example (Coming Soon)",
+            "summary": "Hybrid Search Example",
             "value": {
                 "type": "hybrid_search",
                 "text": "quarterly sales analysis",
@@ -229,21 +229,6 @@ SEARCH_REQUEST_EXAMPLES = cast(
                 }
             },
         },
-        501: {
-            "description": "Not Implemented - Search type not yet supported",
-            "content": {
-                "application/json": {
-                    "examples": {
-                        "feature_not_implemented": {
-                            "summary": "Keyword or hybrid search not yet implemented",
-                            "value": {
-                                "detail": "Search type 'keywords_search' or 'hybrid_search' is not yet implemented. Currently only 'semantic_search' is supported."
-                            },
-                        }
-                    }
-                }
-            },
-        },
     },
     tags=["Primitives"],
     openapi_extra={
@@ -253,8 +238,8 @@ SEARCH_REQUEST_EXAMPLES = cast(
                 "Request body for searching document chunks using different strategies.\n\n"
                 "Supports three search types:\n"
                 "- **semantic_search**: Find chunks based on semantic similarity to the text query\n"
-                "- **keywords_search**: Find chunks containing specific keywords (coming soon)\n"
-                "- **hybrid_search**: Combine semantic and keyword matching (coming soon)\n\n"
+                "- **keywords_search**: Find chunks containing specific keywords\n"
+                "- **hybrid_search**: Combine semantic and keyword matching\n\n"
                 "The request body defines search criteria, context filtering options, "
                 "result limits, and expansion settings for retrieving relevant document chunks."
             ),
@@ -314,8 +299,8 @@ def search(
                 "Request body for searching document chunks using different strategies.\n\n"
                 "Supports three search types:\n"
                 "- **semantic_search**: Find chunks based on semantic similarity to the text query\n"
-                "- **keywords_search**: Find chunks containing specific keywords (coming soon)\n"
-                "- **hybrid_search**: Combine semantic and keyword matching (coming soon)\n\n"
+                "- **keywords_search**: Find chunks containing specific keywords\n"
+                "- **hybrid_search**: Combine semantic and keyword matching\n\n"
                 "The request body defines search criteria, context filtering options, "
                 "result limits, and expansion settings for retrieving relevant document chunks."
             ),
@@ -331,10 +316,10 @@ def search(
     Search Types:
     * **Semantic Search**: Uses vector embeddings to find chunks with similar meaning
       to the provided text query, regardless of exact keyword matches
-    * **Keyword Search**: Finds chunks containing specific keywords with exact or
-      fuzzy matching capabilities (implementation pending)
+    * **Keyword Search**: Finds chunks containing specific keywords, ranked by
+      keyword coverage and frequency
     * **Hybrid Search**: Combines semantic similarity with keyword matching for
-      comprehensive results (implementation pending)
+      comprehensive results, fused with reciprocal rank fusion
 
     Key Features:
     * **Score-based Ranking**: Results include similarity/relevance scores
@@ -353,15 +338,17 @@ def search(
 
     Current Implementation Status:
     * ✅ Semantic Search: Fully implemented and production-ready
-    * 🚧 Keyword Search: Planned feature, returns 400 if requested
-    * 🚧 Hybrid Search: Planned feature, returns 400 if requested
+    * ✅ Keyword Search: Fully implemented, exact term matching
+    * ✅ Hybrid Search: Fully implemented, fuses semantic and keyword results
 
     Notes:
     * Higher scores indicate better matches
     * Expansion increases response time but provides richer context
     * Use `/artifacts/list` to discover available collections and metadata
     * Semantic search works best for conceptual queries
-    * Keyword search (when available) will excel at exact term matching
+    * Keyword search excels at exact term matching
+    * Hybrid search results record their retrieval paths in
+      `metadata.retrieval_sources`
     """
     service: PrimitivesService = request.state.injector.get(PrimitivesService)
     response = service.search(body)

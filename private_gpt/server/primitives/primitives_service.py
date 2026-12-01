@@ -6,6 +6,8 @@ from pydantic import BaseModel, Field
 
 from private_gpt.chat.extensions.context_filter import ContextFilter
 from private_gpt.components.chunk.models import Chunk
+from private_gpt.server.primitives.hybrid_search_service import HybridSearchService
+from private_gpt.server.primitives.keyword_search_service import KeywordSearchService
 from private_gpt.server.primitives.semantic_search_service import SemanticSearchService
 
 
@@ -197,7 +199,7 @@ DataSearchResponse = Annotated[
 
 
 class SearchResponse(BaseModel):
-    """Response containing semantically relevant document chunks."""
+    """Response containing the relevant document chunks."""
 
     object: Literal["list"] = Field(
         default="list", description="Response object type identifier"
@@ -216,14 +218,18 @@ class PrimitivesService:
     def __init__(
         self,
         semantic_search_service: SemanticSearchService,
+        keyword_search_service: KeywordSearchService,
+        hybrid_search_service: HybridSearchService,
     ) -> None:
         self.semantic_search_service = semantic_search_service
+        self.keyword_search_service = keyword_search_service
+        self.hybrid_search_service = hybrid_search_service
 
     def search(
         self,
         search: SearchBody,
     ) -> SearchResponse:
-        """Perform a semantic search based on the provided query and context filter."""
+        """Perform a search based on the provided query and context filter."""
         match search:
             case SemanticSearch():
                 chunks = self.semantic_search_service.retrieve_semantic_relevant(
@@ -233,6 +239,26 @@ class PrimitivesService:
                     expand=search.expand,
                     score_threshold=search.score_threshold,
                     validate=search.check,
+                )
+                return SearchResponse(
+                    data=chunks,
+                )
+            case KeywordSearch():
+                chunks = self.keyword_search_service.retrieve_keyword_relevant(
+                    keywords=search.keywords,
+                    context_filter=search.context_filter,
+                    limit=search.limit,
+                )
+                return SearchResponse(
+                    data=chunks,
+                )
+            case HybridSearch():
+                chunks = self.hybrid_search_service.retrieve_hybrid_relevant(
+                    text=search.text,
+                    keywords=search.keywords,
+                    context_filter=search.context_filter,
+                    limit=search.limit,
+                    expand=search.expand,
                 )
                 return SearchResponse(
                     data=chunks,
