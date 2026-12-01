@@ -77,6 +77,10 @@ retrieval:
 chat:
   engine_mode: ${PGPT_CHAT_ENGINE_MODE:async}
   max_iterations: ${PGPT_CHAT_MAX_ITERATIONS:100}
+  # Total token budget (input + output, accumulated across all model
+  # iterations and tool rounds) for a single chat turn. 0 disables it
+  # (legacy behavior). A per-request `token_budget` overrides this value.
+  token_budget: ${PGPT_CHAT_TOKEN_BUDGET:0}
   loop_detection_interval: ${PGPT_CHAT_LOOP_DETECTION_INTERVAL:10}
   allow_use_default_prompt: ${PGPT_ALLOW_USE_DEFAULT_PROMPT:true}
   allow_use_context: ${PGPT_ALLOW_USE_CONTEXT:true}

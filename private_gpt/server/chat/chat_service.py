@@ -191,6 +191,7 @@ class ChatService:
             response_interceptors=chain.response_interceptors,
             tool_interceptors=chain.tool_interceptors,
             max_iterations=self.settings.chat.max_iterations,
+            token_budget=self.settings.chat.token_budget,
             container_registry=self.container_registry,
             tool_scheduler=self._tool_scheduler,
             chat_scheduler=self._chat_scheduler,
@@ -206,6 +207,7 @@ class ChatService:
                 response_interceptors=chain.response_interceptors,
                 tool_interceptors=chain.tool_interceptors,
                 max_iterations=self.settings.chat.max_iterations,
+                token_budget=self.settings.chat.token_budget,
                 container_registry=self.container_registry,
                 tool_scheduler=self._tool_scheduler,
             )

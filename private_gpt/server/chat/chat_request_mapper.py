@@ -245,6 +245,7 @@ class ChatRequestMapper:
             if output_cls
             else None,
             sampling_params=sampling_params,
+            token_budget=body.token_budget,
             mcp_servers=body.mcp_servers,
         )
 

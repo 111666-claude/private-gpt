@@ -613,6 +613,20 @@ class ChatRequest(BaseModel):
     sampling_params: dict[str, Any] = Field(
         default_factory=dict, description="Parameters for sampling in the LLM."
     )
+    token_budget: int | None = Field(
+        default=None,
+        ge=1,
+        description=(
+            "Optional total token budget (input + output across all model "
+            "iterations and tool rounds) for this single chat turn. When "
+            "set, the loop stops before the next model/tool call once the "
+            "cumulative reported usage reaches it and emits "
+            "stop_reason='token_budget_exceeded' with the cumulative usage. "
+            "When None, the server default (settings.chat.token_budget) "
+            "applies; if that is also unset, budgeting is disabled and the "
+            "legacy behavior is preserved."
+        ),
+    )
     mcp_servers: list[McpServerConfig] = Field(
         default_factory=list,
         description="List of MCP server configurations. "

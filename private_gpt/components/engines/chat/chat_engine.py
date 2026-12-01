@@ -61,6 +61,11 @@ from private_gpt.components.engines.chat.models.execution_hooks import (
     ExecutionHooks,
     ToolExecutionHook,
 )
+from private_gpt.components.engines.chat.token_budget import (
+    TOKEN_BUDGET_EXCEEDED_REASON,
+    TokenBudgetTracker,
+    normalize_token_budget,
+)
 from private_gpt.components.engines.chat.utils.request_builder import (
     build_initial_context_stack,
     build_request_from_context_stack,
@@ -136,10 +141,7 @@ class _LoopRun:
     state: ChatState
     llm: FunctionCallingLLM
     stopped: bool = False
-    total_input_tokens: int = 0
-    total_output_tokens: int = 0
-    has_input_usage: bool = False
-    has_output_usage: bool = False
+    budget_tracker: TokenBudgetTracker = field(default_factory=TokenBudgetTracker)
     block_count: int = 0
     hooks: list[ToolExecutionHook] = field(default_factory=list)
 
@@ -210,6 +212,7 @@ class ChatLoopEngine:
         request_interceptors: list[ChatRequestLoopInterceptor] | None = None,
         response_interceptors: list[ChatResponseLoopInterceptor] | None = None,
         max_iterations: int | None = None,
+        token_budget: int | None = None,
         container_registry: ContainerRegistry | None = None,
         tool_scheduler: BaseToolScheduler | None = None,
         tool_interceptors: list[ToolExecutionInterceptor] | None = None,
@@ -226,9 +229,17 @@ class ChatLoopEngine:
             EnsureTimestampInContentBlocksInterceptor(),
         ]
         self._max_iterations = max_iterations
+        self._token_budget = normalize_token_budget(token_budget)
         self._container_registry = container_registry
         self._tool_scheduler: BaseToolScheduler = tool_scheduler or LocalToolScheduler()
         self._tool_interceptors = tool_interceptors or []
+
+    def _resolve_token_budget(self, request: ChatRequest) -> int | None:
+        """Per-request override wins; otherwise the engine's server default."""
+        request_budget = getattr(request, "token_budget", None)
+        if request_budget is not None:
+            return normalize_token_budget(request_budget)
+        return self._token_budget
 
     async def run(
         self,
@@ -296,6 +307,13 @@ class ChatLoopEngine:
             run.state.runtime.max_iterations is None
             or run.state.runtime.iteration < run.state.runtime.max_iterations
         ):
+            # Budget boundary: the previous iteration's usage has been
+            # accumulated. Stop before scheduling the next model call (and
+            # therefore before any next-round tool call). The iteration that
+            # crossed the budget has already completed its in-flight work.
+            if run.budget_tracker.exhausted:
+                self._emit_budget_stop(run, handler)
+                break
             await self._run_intercepted_iteration(run, handler)
 
         if not run.stopped:
@@ -311,6 +329,23 @@ class ChatLoopEngine:
             )
             handler.emit(RawMessageStopEvent.from_defaults())
             run.state.output.status = ChatStatus.COMPLETED
+
+    def _emit_budget_stop(self, run: _LoopRun, handler: _LoopEventHandler) -> None:
+        """Emit the terminal protocol events for a reached token budget."""
+        run.stopped = True
+        run.state = run.state.model_copy(deep=True)
+        run.state.output.stop_reason = TOKEN_BUDGET_EXCEEDED_REASON
+        run.state.output.status = ChatStatus.COMPLETED
+        handler.emit(
+            RawMessageDeltaEvent(
+                delta=MessageOutputDelta(
+                    stop_reason=TOKEN_BUDGET_EXCEEDED_REASON,
+                    container=self._build_container(run),
+                ),
+                usage=self._build_total_usage(run),
+            )
+        )
+        handler.emit(RawMessageStopEvent.from_defaults())
 
     async def _run_intercepted_iteration(
         self,
@@ -473,7 +508,9 @@ class ChatLoopEngine:
         ]
 
         if not tool_calls:
-            stop_reason = assistant_message.additional_kwargs.get("stop_reason")
+            stop_reason = run.budget_tracker.stop_reason_if_exhausted(
+                assistant_message.additional_kwargs.get("stop_reason")
+            )
             run.state = run.state.model_copy(deep=True)
             run.state.output.stop_reason = stop_reason
             run.state.output.status = ChatStatus.COMPLETED
@@ -522,13 +559,16 @@ class ChatLoopEngine:
             return
 
         if has_external_tool:
+            stop_reason = run.budget_tracker.stop_reason_if_exhausted(
+                StopReasonEnum.TOOL_USE.value
+            )
             run.state = run.state.model_copy(deep=True)
             run.state.output.pending_external_tool_calls = pending_external
-            run.state.output.stop_reason = StopReasonEnum.TOOL_USE.value
+            run.state.output.stop_reason = stop_reason
             run.stopped = True
             handler.emit(
                 RawMessageDeltaEvent(
-                    delta=MessageOutputDelta(stop_reason=StopReasonEnum.TOOL_USE.value),
+                    delta=MessageOutputDelta(stop_reason=stop_reason),
                     usage=self._build_total_usage(run),
                 )
             )
@@ -887,6 +927,7 @@ class ChatLoopEngine:
                     update={"structured_outputs": structured}
                 )
 
+        token_budget = self._resolve_token_budget(request)
         state = ChatState(
             input=ChatInputState(
                 request=request,
@@ -897,6 +938,7 @@ class ChatLoopEngine:
             runtime=ChatRuntimeState(
                 iteration=0,
                 max_iterations=self._max_iterations,
+                token_budget=token_budget,
             ),
             output=ChatOutputState(),
             timeline=[],
@@ -906,6 +948,7 @@ class ChatLoopEngine:
             state=state,
             llm=llm,
             hooks=list(hooks or []),
+            budget_tracker=TokenBudgetTracker(budget=token_budget),
         )
 
     async def run_interceptor_phase(
@@ -1131,23 +1174,12 @@ class ChatLoopEngine:
     @staticmethod
     def _accumulate_usage(run: _LoopRun, message: ChatMessage) -> None:
         """Accumulate usage counters from one assistant message."""
-        raw_input_tokens = message.additional_kwargs.get("input_tokens")
-        if isinstance(raw_input_tokens, int):
-            run.total_input_tokens += raw_input_tokens
-            run.has_input_usage = True
-
-        raw_output_tokens = message.additional_kwargs.get("output_tokens")
-        if isinstance(raw_output_tokens, int):
-            run.total_output_tokens += raw_output_tokens
-            run.has_output_usage = True
+        run.budget_tracker.record_message(message)
 
     @staticmethod
     def _build_total_usage(run: _LoopRun) -> Usage:
         """Build cumulative usage from all completed iterations."""
-        return Usage(
-            input_tokens=run.total_input_tokens if run.has_input_usage else None,
-            output_tokens=run.total_output_tokens if run.has_output_usage else None,
-        )
+        return run.budget_tracker.build_usage()
 
     def _build_container(self, run: _LoopRun) -> Container | None:
         """Return a container handle if a persistent session was registered."""

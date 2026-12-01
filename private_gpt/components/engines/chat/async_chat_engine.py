@@ -81,6 +81,11 @@ from private_gpt.components.engines.chat.models.chat_state import (
 from private_gpt.components.engines.chat.models.execution_hooks import (
     ExecutionHooks,
 )
+from private_gpt.components.engines.chat.token_budget import (
+    TOKEN_BUDGET_EXCEEDED_REASON,
+    TokenBudgetTracker,
+    normalize_token_budget,
+)
 from private_gpt.components.engines.chat.utils.request_builder import (
     build_initial_context_stack,
     build_request_from_context_stack,
@@ -216,10 +221,7 @@ class _Run:
 
     state: ChatState
     llm: FunctionCallingLLM
-    total_input_tokens: int = 0
-    total_output_tokens: int = 0
-    has_input_usage: bool = False
-    has_output_usage: bool = False
+    tracker: TokenBudgetTracker = field(default_factory=TokenBudgetTracker)
     block_count: int = 0
     hooks: ExecutionHooks = field(default_factory=ExecutionHooks)
 
@@ -340,6 +342,7 @@ class AsyncChatEngine:
         request_interceptors: list[ChatRequestLoopInterceptor] | None = None,
         response_interceptors: list[ChatResponseLoopInterceptor] | None = None,
         max_iterations: int | None = None,
+        token_budget: int | None = None,
         container_registry: ContainerRegistry | None = None,
         tool_scheduler: BaseToolScheduler | None = None,
         tool_interceptors: list[ToolExecutionInterceptor] | None = None,
@@ -357,6 +360,7 @@ class AsyncChatEngine:
             EnsureTimestampInContentBlocksInterceptor(),
         ]
         self._max_iterations = max_iterations
+        self._token_budget = normalize_token_budget(token_budget)
         self._container_registry = container_registry
         self._tool_scheduler: BaseToolScheduler = tool_scheduler or LocalToolScheduler()
         self._tool_interceptors = tool_interceptors or []
@@ -431,9 +435,14 @@ class AsyncChatEngine:
         if state.output.status == ChatStatus.WAITING:
             return state
         elif state.output.status == ChatStatus.COMPLETED:
+            close_stop_reason = self._budget_stop_reason(
+                request=state.input.request,
+                runtime=state.runtime,
+                fallback=state.output.stop_reason,
+            )
             close_state = await self._execute_close(
                 state.input.request,
-                state.output.stop_reason,
+                close_stop_reason,
                 new_payload,
                 hooks,
                 channel,
@@ -629,6 +638,26 @@ class AsyncChatEngine:
                     channel,
                     original_input=original_input,
                 )
+            # Budget boundary at the top of every phase: the carried payload
+            # holds cumulative usage from all completed iterations (including
+            # pre-resume ones). When the budget is reached, close with the
+            # budget reason without running another LLM/tool phase.
+            budget_tracker = TokenBudgetTracker.from_accounting(
+                self._effective_token_budget(request, runtime),
+                input_tokens=payload.total_input_tokens,
+                output_tokens=payload.total_output_tokens,
+                has_input_usage=payload.has_input_usage,
+                has_output_usage=payload.has_output_usage,
+            )
+            if budget_tracker.exhausted:
+                return await self._execute_close(
+                    request,
+                    TOKEN_BUDGET_EXCEEDED_REASON,
+                    payload,
+                    hooks,
+                    channel,
+                    original_input=original_input,
+                )
             state = await self._execute_before_iteration(
                 request,
                 iteration,
@@ -662,9 +691,14 @@ class AsyncChatEngine:
             if state.output.status == ChatStatus.WAITING:
                 return state
             elif state.output.status == ChatStatus.COMPLETED:
+                close_stop_reason = self._budget_stop_reason(
+                    request=state.input.request,
+                    runtime=state.runtime,
+                    fallback=state.output.stop_reason,
+                )
                 close_state = await self._execute_close(
                     state.input.request,
-                    state.output.stop_reason,
+                    close_stop_reason,
                     new_payload,
                     hooks,
                     channel,
@@ -1058,7 +1092,10 @@ class AsyncChatEngine:
 
     async def _run_iteration(self, run: _Run, handler: _EventHandler) -> None:
         """One LLM call. Sets status; stop events are emitted by run_close."""
-        input_tokens, output_tokens = run.total_input_tokens, run.total_output_tokens
+        input_tokens, output_tokens = (
+            run.tracker.input_tokens,
+            run.tracker.output_tokens,
+        )
         with iteration_span(
             run.state.runtime.iteration + 1,
             self._build_tools(run.state),
@@ -1079,8 +1116,8 @@ class AsyncChatEngine:
                 )
                 if run.state.input.request.messages
                 else 0,
-                input_tokens=run.total_input_tokens - input_tokens,
-                output_tokens=run.total_output_tokens - output_tokens,
+                input_tokens=run.tracker.input_tokens - input_tokens,
+                output_tokens=run.tracker.output_tokens - output_tokens,
             )
 
     async def _run_iteration_body(self, run: _Run, handler: _EventHandler) -> None:
@@ -1772,9 +1809,49 @@ class AsyncChatEngine:
     # Initialization and interceptor phases
     # ------------------------------------------------------------------
 
+    def _effective_token_budget(
+        self,
+        request: ChatRequest | None,
+        runtime: ChatRuntimeState | None = None,
+    ) -> int | None:
+        """Resolve the active budget.
+
+        Precedence is persisted runtime budget, then the per-request
+        override, then the engine's server-default (settings) budget.
+        """
+        if runtime is not None and runtime.token_budget is not None:
+            return normalize_token_budget(runtime.token_budget)
+        request_budget = getattr(request, "token_budget", None)
+        if request_budget is not None:
+            return normalize_token_budget(request_budget)
+        return self._token_budget
+
+    def _budget_stop_reason(
+        self,
+        *,
+        request: ChatRequest,
+        runtime: ChatRuntimeState,
+        fallback: str | None,
+    ) -> str | None:
+        """Return the budget stop reason when the budget is reached.
+
+        When cumulative usage is at or over the budget the budget reason is
+        returned; otherwise the iteration's own stop reason (fallback) is
+        preserved.
+        """
+        tracker = TokenBudgetTracker.from_accounting(
+            self._effective_token_budget(request, runtime),
+            input_tokens=runtime.total_input_tokens,
+            output_tokens=runtime.total_output_tokens,
+            has_input_usage=runtime.has_input_usage,
+            has_output_usage=runtime.has_output_usage,
+        )
+        return tracker.stop_reason_if_exhausted(fallback)
+
     def _restore_runtime(
         self,
         *,
+        request: ChatRequest | None = None,
         runtime: ChatRuntimeState | None = None,
         runtime_cache: ChatRuntimeCache | None = None,
     ) -> ChatRuntimeState:
@@ -1782,9 +1859,12 @@ class AsyncChatEngine:
             restored = runtime.model_copy(deep=True)
             if restored.max_iterations is None:
                 restored.max_iterations = self._max_iterations
+            if restored.token_budget is None:
+                restored.token_budget = self._effective_token_budget(request)
             return restored
         return ChatRuntimeState(
             max_iterations=self._max_iterations,
+            token_budget=self._effective_token_budget(request),
             cache=runtime_cache or ChatRuntimeCache(),
         )
 
@@ -1828,6 +1908,7 @@ class AsyncChatEngine:
                     )
 
         restored_runtime = self._restore_runtime(
+            request=request,
             runtime=runtime,
             runtime_cache=runtime_cache,
         )
@@ -1855,6 +1936,7 @@ class AsyncChatEngine:
             state=state,
             llm=llm,
             hooks=hooks or ExecutionHooks(),
+            tracker=TokenBudgetTracker(budget=restored_runtime.token_budget),
         )
         for message in request.messages:
             self._accumulate_usage(run, message)
@@ -1865,19 +1947,26 @@ class AsyncChatEngine:
         self, run: _Run, payload: IterationCheckpointPayload
     ) -> None:
         run.state.runtime.model_id = payload.model_id
-        if payload.has_input_usage:
-            run.total_input_tokens = payload.total_input_tokens
-            run.has_input_usage = True
-        if payload.has_output_usage:
-            run.total_output_tokens = payload.total_output_tokens
-            run.has_output_usage = True
+        # Restore cumulative accounting from the persisted phase payload.
+        # This is an overwrite (not an addition): materialized request
+        # history also carries prior usage kwargs, and re-adding those here
+        # would double-count after a resume.
+        run.tracker = TokenBudgetTracker.from_accounting(
+            run.state.runtime.token_budget,
+            input_tokens=payload.total_input_tokens if payload.has_input_usage else 0,
+            output_tokens=payload.total_output_tokens
+            if payload.has_output_usage
+            else 0,
+            has_input_usage=payload.has_input_usage,
+            has_output_usage=payload.has_output_usage,
+        )
         self._store_runtime_usage(run)
 
     def _store_runtime_usage(self, run: _Run) -> None:
-        run.state.runtime.total_input_tokens = run.total_input_tokens
-        run.state.runtime.total_output_tokens = run.total_output_tokens
-        run.state.runtime.has_input_usage = run.has_input_usage
-        run.state.runtime.has_output_usage = run.has_output_usage
+        run.state.runtime.total_input_tokens = run.tracker.input_tokens
+        run.state.runtime.total_output_tokens = run.tracker.output_tokens
+        run.state.runtime.has_input_usage = run.tracker.has_input_usage
+        run.state.runtime.has_output_usage = run.tracker.has_output_usage
 
     async def run_interceptor_phase(
         self,
@@ -1965,22 +2054,12 @@ class AsyncChatEngine:
 
     @staticmethod
     def _accumulate_usage(run: _Run, message: ChatMessage) -> None:
-        raw_input_tokens = message.additional_kwargs.get("input_tokens")
-        if isinstance(raw_input_tokens, int):
-            run.total_input_tokens += raw_input_tokens
-            run.has_input_usage = True
-
-        raw_output_tokens = message.additional_kwargs.get("output_tokens")
-        if isinstance(raw_output_tokens, int):
-            run.total_output_tokens += raw_output_tokens
-            run.has_output_usage = True
+        """Accumulate usage counters from one assistant message."""
+        run.tracker.record_message(message)
 
     @staticmethod
     def _build_total_usage(run: _Run) -> Usage:
-        return Usage(
-            input_tokens=run.total_input_tokens if run.has_input_usage else None,
-            output_tokens=run.total_output_tokens if run.has_output_usage else None,
-        )
+        return run.tracker.build_usage()
 
     def _build_container(self, run: _Run) -> Container | None:
         if self._container_registry is None:

@@ -571,6 +571,18 @@ class ChatSettings(BaseModel):
         default=100,
         description="Maximum number of iterations for the chat loop.",
     )
+    token_budget: int | None = Field(
+        default=None,
+        description=(
+            "Optional total token budget (cumulative input + output across "
+            "all model iterations and tool rounds) for a single chat turn. "
+            "When set, execution stops before the next model/tool call once "
+            "reported usage reaches the budget and the response carries "
+            "stop_reason='token_budget_exceeded' plus the cumulative usage. "
+            "0/unset disables the budget and preserves the legacy behavior. "
+            "A per-request token_budget overrides this default."
+        ),
+    )
     loop_detection_interval: int | None = Field(
         default=None,
         description=(
@@ -668,6 +680,10 @@ class ChatSettings(BaseModel):
         # If maximum_context_length is set to 0, set it to None
         if self.maximum_context_length == 0:
             self.maximum_context_length = None
+        # A non-positive token budget means "unset" (the YAML/env default
+        # uses 0); the tracker treats None as budget disabled.
+        if self.token_budget is not None and self.token_budget <= 0:
+            self.token_budget = None
         # If tldr_timeout is set to 0, set it to None
         if self.tldr_timeout == 0:
             self.tldr_timeout = None

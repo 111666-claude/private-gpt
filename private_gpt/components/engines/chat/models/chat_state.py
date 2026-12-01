@@ -50,6 +50,13 @@ class ChatRuntimeState(BaseModel):
 
     iteration: int = 0
     max_iterations: int | None = None
+    token_budget: int | None = Field(
+        default=None,
+        description=(
+            "Effective cumulative token budget for this chat turn "
+            "(request override or server default). None disables budgeting."
+        ),
+    )
     cache: "ChatRuntimeCache" = Field(default_factory=lambda: ChatRuntimeCache())
     next_block_count: int = 0
     total_input_tokens: int = 0

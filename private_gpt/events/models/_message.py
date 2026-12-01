@@ -96,6 +96,7 @@ class StopReasonEnum(enum.StrEnum):
     TOOL_USE = "tool_use"
     PAUSE_TURN = "pause_turn"
     REFUSAL = "refusal"
+    TOKEN_BUDGET_EXCEEDED = "token_budget_exceeded"
 
     @classmethod
     def convert_from_vllm(

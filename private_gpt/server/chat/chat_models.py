@@ -104,6 +104,21 @@ class ChatBody(MessagesInputBase):
         default=None,
         description="""Maximum number of tokens to generate in the response.""",
     )
+    token_budget: Annotated[
+        int | None,
+        WithJsonSchema({"type": "integer", "minimum": 1}),
+    ] = Field(
+        default=None,
+        description=(
+            "Optional total token budget for the whole chat turn "
+            "(cumulative input + output across every model iteration and "
+            "tool round). When reached, the server stops before the next "
+            "model/tool call and returns stop_reason "
+            "'token_budget_exceeded' with the cumulative usage. Overrides "
+            "the server-wide chat.token_budget setting; omit to use the "
+            "server default (unset means no budget)."
+        ),
+    )
     stop_sequences: list[str] = Field(
         default_factory=list,
         description="Custom stop sequences that stop generation when matched.",
