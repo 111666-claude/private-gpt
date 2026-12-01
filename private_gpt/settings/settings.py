@@ -545,6 +545,17 @@ class SchedulerSettings(BaseModel):
             "request fails. Only used when mode is 'celery'."
         ),
     )
+    local_async_tools: bool = Field(
+        default=False,
+        description=(
+            "When tools.mode is 'local', run server tools as tracked "
+            "background tasks (the Celery-style async flow) instead of "
+            "inline blocking calls. Enables cooperative cancellation of "
+            "in-flight local tool calls and resumable chat callbacks for "
+            "local deployments; leave disabled to preserve the inline "
+            "behaviour of the loop engine."
+        ),
+    )
 
 
 class SchedulerConfig(BaseModel):

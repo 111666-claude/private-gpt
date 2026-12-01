@@ -370,6 +370,7 @@ scheduler:
   tools:
     mode: ${PGPT_TOOLS_SCHEDULER_MODE:local}
     celery_queue: ${PGPT_TOOLS_CELERY_QUEUE:tools}
+    local_async_tools: ${PGPT_TOOLS_LOCAL_ASYNC:false}
 
 transformation:
   pptx:

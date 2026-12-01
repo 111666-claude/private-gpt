@@ -135,6 +135,8 @@ class ResumableChatRunner:
                 ),
             )
         finally:
+            for task_id in tool_task_ids:
+                self._tool_scheduler.discard_call(task_id)
             await self._state.cleanup(execution_id)
             await self._events.finish(execution_id)
         return chat_cancelled or any(result is True for result in tool_cancellations)
@@ -285,6 +287,8 @@ class ResumableChatRunner:
             await self._state.mark_terminal(execution_id, "completed")
             await self._state.cleanup(execution_id)
             await self._events.finish(execution_id)
+            for task_id in state.output.pending_async_tools.values():
+                self._tool_scheduler.discard_call(task_id)
             return
 
         checkpoint_id = uuid4().hex
@@ -318,6 +322,8 @@ class ResumableChatRunner:
                 ),
                 return_exceptions=True,
             )
+            for task_id in state.output.pending_async_tools.values():
+                self._tool_scheduler.discard_call(task_id)
             return
         checkpoint = await self._state.load(execution_id)
         assert checkpoint is not None
@@ -370,6 +376,8 @@ class ResumableChatRunner:
             ),
             return_exceptions=True,
         )
+        for task_id in tool_task_ids:
+            self._tool_scheduler.discard_call(task_id)
 
     async def fail_abandoned(self, execution_id: str, reason: str) -> None:
         await self._cancel_pending_tools(execution_id)

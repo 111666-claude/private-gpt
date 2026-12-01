@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from types import SimpleNamespace
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -152,3 +153,75 @@ async def test_celery_tool_scheduler_cancel_revokes_task(
         while not celery_app.control.revoke.called:
             await asyncio.sleep(0.01)
     celery_app.control.revoke.assert_called_once_with("task-abc", terminate=True)
+
+
+def _factory_settings(*, mode: str, local_async_tools: bool = False) -> Any:
+    return SimpleNamespace(
+        scheduler=SimpleNamespace(
+            tools=SimpleNamespace(
+                mode=mode,
+                celery_queue="tools",
+                callback_timeout_seconds=42,
+                local_async_tools=local_async_tools,
+            )
+        )
+    )
+
+
+def test_factory_builds_inline_local_scheduler_by_default() -> None:
+    from private_gpt.components.tools.tool_scheduler import ToolSchedulerFactory
+
+    factory = ToolSchedulerFactory(
+        settings=_factory_settings(mode="local"),
+        injector=MagicMock(),
+    )
+
+    scheduler = factory.get()
+
+    assert isinstance(scheduler, LocalToolScheduler)
+    assert scheduler.is_async is False
+
+
+def test_factory_builds_background_local_scheduler_when_enabled() -> None:
+    from private_gpt.components.tools.tool_scheduler import ToolSchedulerFactory
+
+    factory = ToolSchedulerFactory(
+        settings=_factory_settings(mode="local", local_async_tools=True),
+        injector=MagicMock(),
+    )
+
+    scheduler = factory.get()
+
+    assert isinstance(scheduler, LocalToolScheduler)
+    assert scheduler.is_async is True
+
+
+def test_factory_builds_celery_scheduler_for_celery_mode() -> None:
+    from private_gpt.components.tools.tool_scheduler import ToolSchedulerFactory
+
+    injector = MagicMock()
+    injector.get.return_value = CeleryToolScheduler(
+        settings=_factory_settings(mode="celery")
+    )
+    factory = ToolSchedulerFactory(
+        settings=_factory_settings(mode="celery", local_async_tools=True),
+        injector=injector,
+    )
+
+    scheduler = factory.get()
+
+    assert isinstance(scheduler, CeleryToolScheduler)
+    # The local-only flag never changes Celery behaviour.
+    assert scheduler.is_async is True
+
+
+def test_factory_rejects_unknown_mode() -> None:
+    from private_gpt.components.tools.tool_scheduler import ToolSchedulerFactory
+
+    factory = ToolSchedulerFactory(
+        settings=_factory_settings(mode="nonsense"),
+        injector=MagicMock(),
+    )
+
+    with pytest.raises(ValueError, match=r"Unknown scheduler\.tools\.mode"):
+        factory.get()
