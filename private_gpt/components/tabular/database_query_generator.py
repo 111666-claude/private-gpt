@@ -262,6 +262,17 @@ class InspectorConfig(BaseModel):
 
 _ansi_escape = re.compile(r"\x1B(?:[@-Z\\-_]|\[[0-?]*[ -/]*[@-~])")
 
+_CALL_STATEMENT_RE = re.compile(r"^\s*CALL\b", re.IGNORECASE)
+_FETCH_STATEMENT_RE = re.compile(r"^\s*FETCH\b", re.IGNORECASE)
+_FETCH_CURSOR_NAME_RE = re.compile(
+    r"^\s*FETCH\s+(?:ALL|NEXT|FIRST|FORWARD(?:\s+(?:ALL|\d+))?|\d+)\s+"
+    r"(?:FROM|IN)\s+(\"(?:[^\"]|\"\")*\"|\w+)",
+    re.IGNORECASE,
+)
+# Upper bound for the retry loop that guesses how many refcursor OUT
+# parameters a procedure declares when the model omits them.
+_MAX_CURSOR_PARAMS_PER_CALL = 8
+
 
 class DatabaseQueryGenerator:
     """Helper to handle natural language queries against a SQL database.
@@ -284,6 +295,7 @@ class DatabaseQueryGenerator:
     batch_size: int
     timeout_seconds: int | None
     max_mb_result: int | None = 100
+    max_procedure_rows: int | None = 10000
 
     def __init__(
         self,
@@ -300,6 +312,7 @@ class DatabaseQueryGenerator:
         batch_size: int = 1000,
         timeout_seconds: int | None = None,
         max_mb_result: int | None = None,
+        max_procedure_rows: int | None = 10000,
         cache: Cache | None = None,
     ):
         # Need to do it lazily to avoid circular dependency
@@ -321,6 +334,7 @@ class DatabaseQueryGenerator:
         self.batch_size = batch_size
         self.timeout_seconds = timeout_seconds
         self.max_mb_result = max_mb_result
+        self.max_procedure_rows = max_procedure_rows
         self.cache = cache or MemoryCache(max_entries=1000)
 
     def _extract_database_name(self) -> str:
@@ -399,52 +413,122 @@ class DatabaseQueryGenerator:
         template = self._create_transaction_template()
         return template % ";\n".join(queries)
 
-    def _fix_cursor_result(self, query: str) -> str:
-        # Currently only support Postgres cursors, but we need to check with order
-        # type of returns in the postgres procedures
-        if self._dialect in [Dialects.POSTGRES]:
-            call_pattern = r"CALL\s+([\w\.]+)\s*\((.*?)\)"
-            match = re.search(call_pattern, query, re.IGNORECASE | re.DOTALL)
+    @staticmethod
+    def _split_sql_statements(sql: str) -> list[str]:
+        """Split a SQL script into statements on top-level semicolons.
 
-            if not match:
-                return query
-
-            proc_name = match.group(1)
-            params_str = match.group(2).strip()
-
-            # Sometimes when the user does more than one call
-            # the model generate correctly the call with cursor
-            if re.search(r"llm_cursor_\d+", params_str):
-                return query
-
-            param_values = []
-
-            if ":=" in params_str:
-                param_pattern = r"(\w+)\s*:=\s*([^,\)]+)"
-                for param_match in re.finditer(param_pattern, params_str):
-                    value = param_match.group(2).strip()
-                    param_values.append(value)
+        Semicolons inside string literals, quoted identifiers, dollar-quoted
+        blocks, and comments do not split.
+        """
+        statements: list[str] = []
+        current: list[str] = []
+        i = 0
+        n = len(sql)
+        while i < n:
+            ch = sql[i]
+            nxt = sql[i + 1] if i + 1 < n else ""
+            if ch in ("'", '"'):
+                # String literal / quoted identifier; a doubled quote escapes.
+                j = i + 1
+                while j < n:
+                    if sql[j] == ch:
+                        if j + 1 < n and sql[j + 1] == ch:
+                            j += 2
+                            continue
+                        break
+                    j += 1
+                current.append(sql[i : j + 1])
+                i = j + 1
+            elif ch == "-" and nxt == "-":
+                # Line comments are dropped, not kept in the statement.
+                j = sql.find("\n", i)
+                i = n if j == -1 else j
+            elif ch == "/" and nxt == "*":
+                # Block comments are dropped, not kept in the statement.
+                j = sql.find("*/", i + 2)
+                i = n if j == -1 else j + 2
+            elif ch == "$" and (m := re.match(r"\$[A-Za-z_0-9]*\$", sql[i:])):
+                # Dollar-quoted string $tag$ ... $tag$
+                tag = m.group(0)
+                end = sql.find(tag, i + len(tag))
+                j = n if end == -1 else end + len(tag)
+                current.append(sql[i:j])
+                i = j
+            elif ch == ";":
+                statement = "".join(current).strip()
+                if statement:
+                    statements.append(statement)
+                current = []
+                i += 1
             else:
-                param_pattern = r"'[^']*'|\"[^\"]*\"|\b[^,]+\b"
-                param_values = [
-                    v.strip()
-                    for v in re.findall(param_pattern, params_str)
-                    if v.strip()
-                ]
+                current.append(ch)
+                i += 1
+        tail = "".join(current).strip()
+        if tail:
+            statements.append(tail)
+        return statements
 
-            params_clean = ", ".join(param_values)
-            cursor_name = f"llm_cursor_{hash(proc_name + params_clean) & 0xFFFFFF}"
+    def _is_postgres_procedure_call(self, sql: str) -> bool:
+        # Currently only Postgres procedures return cursors that need
+        # controlled fetching; other dialects keep the regular path.
+        if self._dialect not in [Dialects.POSTGRES]:
+            return False
+        return any(
+            _CALL_STATEMENT_RE.match(statement)
+            for statement in self._split_sql_statements(sql)
+        )
 
-            if params_clean:
-                params_with_cursor = f"{params_clean}, '{cursor_name}'"
-            else:
-                params_with_cursor = f"'{cursor_name}'"
+    @staticmethod
+    def _parse_fetch_cursor_name(statement: str) -> str | None:
+        match = _FETCH_CURSOR_NAME_RE.match(statement)
+        if not match:
+            return None
+        raw = match.group(1)
+        if raw.startswith('"'):
+            return raw[1:-1].replace('""', '"')
+        return raw
 
-            modified_query = f'CALL {proc_name}({params_with_cursor}); FETCH ALL FROM "{cursor_name}";'
+    @staticmethod
+    def _generated_cursor_names(call_statement: str, count: int) -> list[str]:
+        seed = hash(call_statement) & 0xFFFFFF
+        return [f"llm_cursor_{seed}_{i}" for i in range(count)]
 
-            return modified_query
+    def _append_cursor_parameters(
+        self, call_statement: str, cursor_names: list[str]
+    ) -> str | None:
+        """Rebuild a CALL statement with refcursor OUT parameters appended.
 
-        return query
+        The model usually omits the refcursor OUT parameters a procedure
+        declares, so they are appended with cursor names we control (taken
+        from the model's own FETCH statements when present, generated
+        otherwise). Named notation (``param := value``) is normalized to
+        positional so the extra parameters stay valid.
+        """
+        match = re.search(
+            r"CALL\s+([\w\.\"]+)\s*\((.*)\)", call_statement, re.IGNORECASE | re.DOTALL
+        )
+        if not match:
+            return None
+
+        proc_name = match.group(1)
+        params_str = match.group(2).strip()
+
+        param_values: list[str] = []
+        if ":=" in params_str:
+            param_pattern = r"(\w+)\s*:=\s*('[^']*'|\"[^\"]*\"|[^,\)]+)"
+            param_values = [
+                m.group(2).strip() for m in re.finditer(param_pattern, params_str)
+            ]
+        elif params_str:
+            param_pattern = r"'[^']*'|\"[^\"]*\"|\b[^,]+\b"
+            param_values = [
+                v.strip() for v in re.findall(param_pattern, params_str) if v.strip()
+            ]
+
+        params = param_values + [
+            name if name == "NULL" else f"'{name}'" for name in cursor_names
+        ]
+        return f"CALL {proc_name}({', '.join(params)})"
 
     def _prepare_connection_string(self) -> None:
         parsed = urlparse(self.connection_string)
@@ -621,9 +705,11 @@ class DatabaseQueryGenerator:
         # 1. Try to run the query as-is
         try:
             original_sql = self._extract_sql_code(query, transpile_sql=False)
+            if self._is_postgres_procedure_call(original_sql):
+                # Procedure calls returning refcursors need their own
+                # controlled execution (CALL + FETCH in one transaction).
+                return self._execute_postgres_procedure(original_sql)
             result = exec_func(original_sql)
-            # TODO: review for add cursor support
-            # result = self._check_result(result)
             if result and not result.error:
                 return result
         except (SQLAlchemyError, ProgrammingError) as e:
@@ -674,20 +760,6 @@ class DatabaseQueryGenerator:
                 fixed_result = self._execute_db2_procedure(original_sql)
                 if fixed_result and not fixed_result.error:
                     return fixed_result
-
-        # TODO: This code is for postgres support but now is not used
-        # 4. Try to fix returned SQL cursor errors
-        # if (
-        #    result
-        #    and result.error
-        #    and result.error.type == ErrorType.RETURNED_SQL_CURSOR
-        # ):
-        #    with contextlib.suppress(Exception):
-        #        fixed_sql = self._fix_cursor_result(original_sql)
-        #        if fixed_sql and fixed_sql != original_sql:
-        #            result = exec_func(fixed_sql)
-        #            if result:
-        #                return result
 
         return (
             result
@@ -1298,30 +1370,338 @@ class DatabaseQueryGenerator:
                 return result
         return None
 
-    # TODO: need a review for postgres cursor support
-    def _check_result(self, result: QueryResult) -> QueryResult:
-        if result.error is not None:
-            return result
-        if (
-            result.rows
-            and result.row_count == 1
-            and result.columns
-            and len(result.columns) == 1
-        ):
-            row_value = result.rows[0][0] if result.rows[0] else None
+    def _call_procedure(
+        self,
+        conn: Connection,
+        call_statement: str,
+        fetch_cursor_names: list[str],
+    ) -> Any:
+        """Run the CALL, retrying with cursor OUT parameters when needed.
 
-            if isinstance(row_value, str) and result.query and "CALL" in result.query:
-                result.error = ErrorQueryResult(
-                    type=ErrorType.RETURNED_SQL_CURSOR,
-                    description="The query returned a SQL cursor (refcursor) that requires manual fetching. "
-                    'Keep your original CALL statement, then use FETCH ALL FROM "<cursor_name>" to retrieve the results. '
-                    "Do not use BEGIN, COMMIT, or any other statements—only CALL followed by FETCH.",
+        The model frequently omits the procedure's refcursor OUT parameters.
+        Every attempt runs behind a savepoint so a failed CALL does not abort
+        the transaction; on failure the CALL is retried with cursor names
+        appended (the model's own FETCH cursor names first, then generated
+        ones, growing the count to cover multi-cursor procedures).
+        """
+        conn.exec_driver_sql("SAVEPOINT pgpt_procedure_call")
+        try:
+            return conn.exec_driver_sql(call_statement)
+        except SQLAlchemyError as e:
+            first_error = e
+            conn.exec_driver_sql("ROLLBACK TO SAVEPOINT pgpt_procedure_call")
+            # A canceled statement (e.g. statement_timeout) only gets slower
+            # when retried with more parameters.
+            if getattr(getattr(e, "orig", None), "pgcode", None) == "57014":
+                raise
+
+        candidates: list[list[str]] = []
+        if fetch_cursor_names:
+            candidates.append(fetch_cursor_names)
+        for count in range(1, _MAX_CURSOR_PARAMS_PER_CALL + 1):
+            candidates.append(self._generated_cursor_names(call_statement, count))
+        # Procedures whose OUT parameters are not refcursors (e.g. scalar
+        # OUT values) still need a placeholder per omitted parameter; NULL
+        # coerces to any OUT parameter type.
+        for count in range(1, _MAX_CURSOR_PARAMS_PER_CALL + 1):
+            candidates.append(["NULL"] * count)
+
+        for cursor_names in candidates:
+            retried = self._append_cursor_parameters(call_statement, cursor_names)
+            if retried is None:
+                break
+            try:
+                conn.exec_driver_sql("SAVEPOINT pgpt_procedure_call")
+                return conn.exec_driver_sql(retried)
+            except SQLAlchemyError:
+                conn.exec_driver_sql("ROLLBACK TO SAVEPOINT pgpt_procedure_call")
+
+        raise first_error
+
+    def _fetch_cursor_rows(
+        self,
+        conn: Connection,
+        cursor_name: str,
+        start_time: float,
+        max_rows: int | None,
+    ) -> tuple[list[str], list[Any], str | None]:
+        """Fetch a cursor in bounded batches, honoring row, size, and time limits."""
+        quoted_name = '"' + cursor_name.replace('"', '""') + '"'
+        columns: list[str] = []
+        rows: list[Any] = []
+        warning: str | None = None
+
+        max_bytes = self.max_mb_result * 1024 * 1024 if self.max_mb_result else None
+        batches_limit: int | None = None
+        batch_count = 0
+
+        while True:
+            if (
+                self.timeout_seconds
+                and time.perf_counter() - start_time >= self.timeout_seconds
+            ):
+                warning = (
+                    f"Query time limit reached after fetching {len(rows)} rows from "
+                    f"cursor '{cursor_name}'. The result set may be incomplete due "
+                    "to time constraints."
                 )
-                result.rows = []
-                result.columns = None
-                result.row_count = -1
+                break
 
-        return result
+            if max_rows is not None and len(rows) >= max_rows:
+                warning = (
+                    f"Procedure row limit of {max_rows} rows reached for cursor "
+                    f"'{cursor_name}'. The result set may be incomplete."
+                )
+                break
+
+            fetch_size = self.batch_size
+            if max_rows is not None:
+                fetch_size = max(min(fetch_size, max_rows - len(rows)), 1)
+
+            batch_result = conn.exec_driver_sql(
+                f"FETCH FORWARD {fetch_size} FROM {quoted_name}"
+            )
+            if not columns:
+                # result.keys() is a SQLAlchemy RMKeyView, not a dict
+                columns = [str(k) for k in batch_result.keys()]  # noqa: SIM118
+            batch = batch_result.fetchall()
+            if not batch:
+                break
+
+            rows.extend(batch)
+            batch_count += 1
+
+            if max_rows is not None and len(rows) >= max_rows:
+                warning = (
+                    f"Procedure row limit of {max_rows} rows reached for cursor "
+                    f"'{cursor_name}'. The result set may be incomplete."
+                )
+                break
+
+            if batch_count == 1 and max_bytes:
+                estimated_bytes_per_batch = len(
+                    pickle.dumps(batch, protocol=pickle.HIGHEST_PROTOCOL)
+                )
+                if estimated_bytes_per_batch > 0:
+                    batches_limit = int(max_bytes * 0.9) // estimated_bytes_per_batch
+
+            if batches_limit and batch_count > batches_limit:
+                warning = (
+                    f"Query result size limit of {self.max_mb_result} MB reached "
+                    f"after fetching {len(rows)} rows from cursor '{cursor_name}'. "
+                    "The result set may be incomplete due to size constraints."
+                )
+                break
+
+        return columns, rows, warning
+
+    @staticmethod
+    def _close_cursor(conn: Connection, cursor_name: str) -> None:
+        quoted_name = '"' + cursor_name.replace('"', '""') + '"'
+        with contextlib.suppress(SQLAlchemyError):
+            conn.exec_driver_sql(f"CLOSE {quoted_name}")
+
+    @staticmethod
+    def _merge_result_sets(
+        result_sets: list[tuple[str, list[str], list[Any]]],
+    ) -> tuple[list[str], list[Any], str | None]:
+        """Merge per-cursor result sets into a single columns/rows pair.
+
+        A procedure can open several refcursors. Identical column layouts are
+        concatenated; otherwise only the first set is returned and the warning
+        describes what was left out so the model can ask for it explicitly.
+        """
+        first_name, first_columns, first_rows = result_sets[0]
+        if len(result_sets) == 1:
+            return first_columns, first_rows, None
+
+        if all(columns == first_columns for _, columns, _ in result_sets):
+            rows = [row for _, _, set_rows in result_sets for row in set_rows]
+            return first_columns, rows, None
+
+        omitted = ", ".join(
+            f"'{name}' ({len(set_rows)} rows, columns: "
+            f"{', '.join(columns) or 'unknown'})"
+            for name, columns, set_rows in result_sets[1:]
+        )
+        warning = (
+            f"The procedure returned {len(result_sets)} result sets with different "
+            f"columns; only the first one ('{first_name}') is included. "
+            f"Omitted result sets: {omitted}."
+        )
+        return first_columns, first_rows, warning
+
+    def _execute_postgres_procedure(self, sql: str) -> QueryResult:
+        """Execute a PostgreSQL procedure call and read back its refcursors.
+
+        The CALL (plus any FETCH statements the model wrote) runs inside a
+        single transaction that is always closed before returning -- rolled
+        back in readonly mode or on failure, committed otherwise -- and every
+        cursor is closed explicitly, so no connection, transaction, or cursor
+        state leaks into the next query. Fetched rows are bounded by
+        ``max_procedure_rows`` and the whole execution by ``timeout_seconds``.
+        """
+        statements = self._split_sql_statements(sql)
+        calls = [s for s in statements if _CALL_STATEMENT_RE.match(s)]
+        fetches = [s for s in statements if _FETCH_STATEMENT_RE.match(s)]
+        unsupported = [
+            s
+            for s in statements
+            if not _CALL_STATEMENT_RE.match(s) and not _FETCH_STATEMENT_RE.match(s)
+        ]
+
+        if unsupported or len(calls) != 1:
+            details = (
+                f"Unsupported statements: {'; '.join(unsupported)}."
+                if unsupported
+                else f"Expected exactly one CALL statement, found {len(calls)}."
+            )
+            return QueryResult(
+                query=sql,
+                error=ErrorQueryResult(
+                    "PostgreSQL procedure execution accepts exactly one CALL "
+                    "statement plus optional FETCH statements to read the "
+                    f"returned cursor(s). {details} Do not use BEGIN, COMMIT, "
+                    "or any other statement.",
+                    type=ErrorType.RETURNED_SQL_CURSOR,
+                ),
+                row_count=-1,
+            )
+
+        fetch_cursor_names: list[str] = []
+        for fetch in fetches:
+            cursor_name = self._parse_fetch_cursor_name(fetch)
+            if cursor_name is None:
+                return QueryResult(
+                    query=sql,
+                    error=ErrorQueryResult(
+                        "Could not parse the cursor name from FETCH statement: "
+                        f'{fetch!r}. Use FETCH ALL FROM "<cursor_name>".',
+                        type=ErrorType.RETURNED_SQL_CURSOR,
+                    ),
+                    row_count=-1,
+                )
+            fetch_cursor_names.append(cursor_name)
+
+        call_statement = calls[0]
+        conn = self._ensure_connected()
+        start_time = time.perf_counter()
+        warnings: list[str] = []
+
+        # Drop any implicit transaction left over from schema inspection so
+        # the explicit transaction below always starts clean.
+        with contextlib.suppress(SQLAlchemyError):
+            conn.rollback()
+
+        transaction = conn.begin()
+        succeeded = False
+        try:
+            if self.is_readonly:
+                conn.exec_driver_sql("SET TRANSACTION READ ONLY")
+            if self.timeout_seconds:
+                statement_timeout_ms = int(self.timeout_seconds * 1000)
+                conn.exec_driver_sql(
+                    f"SET LOCAL statement_timeout = {statement_timeout_ms}"
+                )
+
+            call_result = self._call_procedure(conn, call_statement, fetch_cursor_names)
+
+            available_cursors = {
+                str(row[0])
+                for row in conn.exec_driver_sql("SELECT name FROM pg_cursors")
+            }
+
+            missing = [
+                name for name in fetch_cursor_names if name not in available_cursors
+            ]
+            if missing:
+                return QueryResult(
+                    query=sql,
+                    error=ErrorQueryResult(
+                        "The procedure call did not open the cursor(s) "
+                        f"{missing} referenced by your FETCH statement(s). "
+                        "Open cursors: "
+                        f"{sorted(available_cursors) or 'none'}. "
+                        "Pass the cursor name(s) as the procedure's refcursor "
+                        "parameter(s) in the CALL statement, or drop the FETCH "
+                        "statements and the returned cursors will be read for you.",
+                        type=ErrorType.RETURNED_SQL_CURSOR,
+                    ),
+                    row_count=-1,
+                )
+
+            cursor_names = fetch_cursor_names or sorted(available_cursors)
+            if not cursor_names:
+                # The procedure returned no refcursor; surface scalar OUT
+                # parameters when the CALL itself produced a row.
+                if call_result is not None and call_result.returns_rows:
+                    out_rows = call_result.fetchall()
+                    succeeded = True
+                    return QueryResult(
+                        query=sql,
+                        rows=out_rows,
+                        columns=[str(k) for k in call_result.keys()],  # noqa: SIM118
+                        row_count=len(out_rows),
+                    )
+                succeeded = True
+                return QueryResult(
+                    query=sql,
+                    rows=[],
+                    columns=[],
+                    row_count=0,
+                    warning="The procedure executed successfully but returned "
+                    "no cursor and no output parameters.",
+                )
+
+            result_sets: list[tuple[str, list[str], list[Any]]] = []
+            total_rows = 0
+            for cursor_name in cursor_names:
+                remaining = (
+                    None
+                    if self.max_procedure_rows is None
+                    else max(self.max_procedure_rows - total_rows, 0)
+                )
+                columns, rows, warning = self._fetch_cursor_rows(
+                    conn, cursor_name, start_time, remaining
+                )
+                if warning:
+                    warnings.append(warning)
+                result_sets.append((cursor_name, columns, rows))
+                total_rows += len(rows)
+                self._close_cursor(conn, cursor_name)
+
+            columns, rows, merge_warning = self._merge_result_sets(result_sets)
+            if merge_warning:
+                warnings.append(merge_warning)
+
+            succeeded = True
+            return QueryResult(
+                query=sql,
+                rows=rows,
+                columns=columns,
+                row_count=len(rows),
+                warning=" ".join(warnings) if warnings else None,
+            )
+        except SQLAlchemyError as e:
+            return QueryResult(
+                query=sql,
+                error=ErrorQueryResult(
+                    description=f"Procedure call failed: {mask_connection_secrets(str(e))}",
+                    type=ErrorType.RETURNED_SQL_CURSOR,
+                ),
+                row_count=-1,
+            )
+        finally:
+            # Never hand a connection with an open transaction (or lingering
+            # cursors) to the next query: readonly work is rolled back, writes
+            # from a successful non-readonly procedure are committed. Ending
+            # the transaction also closes any cursor not closed above.
+            if transaction.is_active:
+                with contextlib.suppress(SQLAlchemyError):
+                    if succeeded and not self.is_readonly:
+                        transaction.commit()
+                    else:
+                        transaction.rollback()
 
     def close(self) -> None:
         """Close any open connections."""

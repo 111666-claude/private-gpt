@@ -1878,6 +1878,10 @@ class DatabaseQuerySettings(BaseModel):
         default=50,
         description="Maximum number of results in MB.",
     )
+    max_procedure_rows: int | None = Field(
+        default=10000,
+        description="Maximum number of rows fetched from a stored procedure cursor.",
+    )
 
 
 class WebSearchSettings(BaseModel):

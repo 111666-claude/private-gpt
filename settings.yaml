@@ -314,6 +314,7 @@ database_query:
   timeout_seconds: ${PGPT_DATABASE_QUERY_TIMEOUT_SECONDS:1000}
   batch_size: ${PGPT_DATABASE_QUERY_BATCH_SIZE:1000}
   max_mb_result: ${PGPT_DATABASE_QUERY_MAX_MB_RESULT:150}
+  max_procedure_rows: ${PGPT_DATABASE_QUERY_MAX_PROCEDURE_ROWS:10000}
 
 web_search:
   enabled: ${PGPT_WEBSEARCH_ENABLED:false}

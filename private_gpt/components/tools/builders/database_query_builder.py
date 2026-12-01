@@ -288,6 +288,7 @@ class DatabaseQueryToolBuilder:
                     batch_size=self.settings.database_query.batch_size,
                     timeout_seconds=self.settings.database_query.timeout_seconds,
                     max_mb_result=self.settings.database_query.max_mb_result,
+                    max_procedure_rows=self.settings.database_query.max_procedure_rows,
                     cache=self.cache,
                 )
                 for sql_artifact in sql_artifacts
@@ -325,6 +326,7 @@ class DatabaseQueryToolBuilder:
                         batch_size=self.settings.database_query.batch_size,
                         timeout_seconds=self.settings.database_query.timeout_seconds,
                         max_mb_result=self.settings.database_query.max_mb_result,
+                        max_procedure_rows=self.settings.database_query.max_procedure_rows,
                         cache=self.cache,
                     )
                     for sql_artifact in sql_artifacts
