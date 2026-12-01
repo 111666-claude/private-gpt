@@ -73,6 +73,12 @@ retrieval:
   top_k: ${PGPT_RETRIEVAL_TOP_K:32}
   maximize_top_k: ${PGPT_MAXIMIZE_TOP_K:true}
   max_merging_recalculations: ${PGPT_MAX_MERGING_RECALCULATIONS:3}
+  # Cap the share of retrieved nodes coming from a single artifact so that
+  # adjacent chunks of one long document cannot crowd out other relevant
+  # documents. Use a value in (0, 1); leave empty to disable. When too few
+  # distinct artifacts are available, remaining high-score nodes backfill.
+  max_artifact_share: ${PGPT_RETRIEVAL_MAX_ARTIFACT_SHARE:}
+  min_nodes_per_artifact: ${PGPT_RETRIEVAL_MIN_NODES_PER_ARTIFACT:1}
 
 chat:
   engine_mode: ${PGPT_CHAT_ENGINE_MODE:async}

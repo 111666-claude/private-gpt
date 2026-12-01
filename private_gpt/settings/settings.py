@@ -456,6 +456,35 @@ class RetrievalSettings(BaseModel):
         default=3,
         description="The maximum number of margin recalculations to perform.",
     )
+    max_artifact_share: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        description=(
+            "Maximum fraction of retrieved nodes that may come from a single "
+            "artifact before context construction, used to guarantee source "
+            "diversity. None (or 1.0) disables the constraint; when not enough "
+            "distinct artifacts are available, remaining high-score nodes are "
+            "backfilled in score order."
+        ),
+    )
+    min_nodes_per_artifact: int = Field(
+        default=1,
+        ge=1,
+        description=(
+            "Minimum number of nodes guaranteed per artifact when "
+            "max_artifact_share would round the per-artifact cap down to zero."
+        ),
+    )
+
+    @field_validator("max_artifact_share", mode="before")
+    @classmethod
+    def _empty_share_to_none(cls, value: object) -> object:
+        # The YAML loader returns an empty string for unset environment
+        # variables without a default; treat it the same as "disabled".
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value
 
 
 class PreprocessTypeSettings(BaseModel):

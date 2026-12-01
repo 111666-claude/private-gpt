@@ -20,6 +20,9 @@ from private_gpt.components.ingest.parse_component import ParseComponent
 from private_gpt.components.llm.llm_component import LLMComponent
 from private_gpt.components.llm.tokenizers.tokenizer_base import TokenizerBase
 from private_gpt.components.node_store.node_store_component import NodeStoreComponent
+from private_gpt.components.postprocessor.source_diversity import (
+    SourceDiversityPostProcessor,
+)
 from private_gpt.components.postprocessor.tree_expansion.tree_expansion_replacement_post_processor import (
     TreeExpansionReplacementPostProcessor,
 )
@@ -165,6 +168,16 @@ class SemanticSearchToolBuilder:
         if similarity_cutoff:
             yield SimilarityPostprocessor(
                 similarity_cutoff=similarity_cutoff,
+            )
+
+        # Limit the share of any single artifact so adjacent chunks of one
+        # long document cannot crowd out other relevant artifacts. Runs after
+        # similarity filtering and before tree expansion, which is where the
+        # token_limit is enforced.
+        if self.settings.retrieval.max_artifact_share is not None:
+            yield SourceDiversityPostProcessor(
+                max_artifact_share=self.settings.retrieval.max_artifact_share,
+                min_nodes_per_artifact=self.settings.retrieval.min_nodes_per_artifact,
             )
 
         # Extend context using tree expansion
