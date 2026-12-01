@@ -81,6 +81,7 @@ class BlobVisibilityMode(enum.StrEnum):
     BINARY = "binary"  # Returns raw base64 data
     INTERNAL = "internal"  # Uploads to private S3, returns internal URI
     PUBLIC = "public"  # Uploads to public S3, returns public URL
+    PRIVATE = "internal"  # Alias for INTERNAL: uploads to the private bucket
 
 
 class PromptConfig(BaseModel):
