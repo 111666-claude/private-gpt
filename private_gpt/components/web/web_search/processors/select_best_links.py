@@ -8,6 +8,14 @@ from llama_index.core import PromptTemplate
 from pydantic import BaseModel
 
 from private_gpt.components.llm.llm_component import LLMComponent
+from private_gpt.components.llm.llm_helper import (
+    get_async_tokenizer_fn,
+    get_tokenizer_fn,
+)
+from private_gpt.components.llm.tokenizers.tokenizer_base import (
+    AsyncTokenizerBase,
+    TokenizerBase,
+)
 from private_gpt.components.tools.builders.summary_builder import (
     SummarizeWorkflowBuilder,
 )
@@ -42,6 +50,33 @@ class RelevanceOutput(BaseModel):
 
 
 MAX_TOKEN_RATIO = 0.9
+
+# The relevance classifier only answers with a structured {relevant: bool},
+# so reserve a small fixed output budget instead of letting the backend
+# default to "context window - prompt".
+RELEVANCE_MAX_OUTPUT_TOKENS = 64
+
+# Fraction of the content budget that a token-aware cut may give up to end on
+# a natural boundary (line break or whitespace).
+BOUNDARY_SNAP_MAX_LOSS = 0.2
+
+# Appended to content that had to be shortened so a truncated page is never
+# mistaken for the whole page.
+TRUNCATION_MARKER = (
+    "\n\n[... content truncated to fit the model context window "
+    "(kept {kept} of {total} tokens) ...]"
+)
+
+# Extra shrink steps, each dropping ~15% of the token budget, if re-measuring
+# the composed prompt still exceeds the budget (tokenizers are not perfectly
+# additive across boundaries).
+SHRINK_FACTOR = 0.85
+MAX_SHRINK_ATTEMPTS = 5
+
+# Upper bound on tokenizer probes when locating a content cut point. Token
+# count grows roughly linearly with characters, so interpolation converges
+# in a handful of probes even for a remote tokenizer (one request per probe).
+MAX_TRUNCATION_PROBES = 10
 
 
 class SelectBestLinks(BaseWebSearchResultProcessor):
@@ -345,21 +380,26 @@ class SelectBestLinks(BaseWebSearchResultProcessor):
     ) -> bool | None:
         start = time.perf_counter()
 
-        # TODO: Move to jinja2 templates
-        prompt_str = (
-            "You are an assistant that evaluates whether the provided text contains relevant, factual, and useful "
-            "information to answer the question:\n"
-            f'"{query}"\n\n'
-            "Respond with True or False only."
-            f"Text to evaluate:\n{res.content}\n\n"
-        )[
-            : int(
-                self._llm_component.get_config(model_id).context_window
-                * MAX_TOKEN_RATIO
+        try:
+            prompt = await self._build_relevance_prompt(
+                query, res.content or "", res.url, model_id
             )
-        ]
+        except Exception as e:
+            # Tokenizer or model metadata unavailable; do not send an
+            # unmeasured (possibly oversized) request, and do not mark the
+            # page itself as failed.
+            logger.debug(f"Could not build relevance prompt for {res.url}: {e}")
+            return None
 
-        prompt = PromptTemplate(template=prompt_str)
+        if prompt is None:
+            # The mandatory parts (instructions and the user question) alone do
+            # not fit the model's input budget. Sending this would only produce a
+            # backend error, so skip the request instead.
+            logger.debug(
+                f"Skipping relevance check for {res.url}: "
+                "prompt cannot fit the model context window"
+            )
+            return None
 
         try:
             llm = self._llm_component.get_llm(model_id)
@@ -368,7 +408,7 @@ class SelectBestLinks(BaseWebSearchResultProcessor):
                 RelevanceOutput,
                 prompt,
                 # A {"relevant": bool} answer; never "context window - prompt".
-                llm_kwargs={"max_tokens": 64},
+                llm_kwargs={"max_tokens": RELEVANCE_MAX_OUTPUT_TOKENS},
             )
 
             logger.debug(f"LLM response: {result}")
@@ -380,6 +420,188 @@ class SelectBestLinks(BaseWebSearchResultProcessor):
         except Exception as e:
             logger.debug(f"Error during async structured relevance validation: {e}")
             return None
+
+    async def _build_relevance_prompt(
+        self,
+        query: str,
+        content: str,
+        url: str,
+        model_id: str | None = None,
+    ) -> PromptTemplate | None:
+        """Build a relevance prompt that fits the target model's token budget.
+
+        The user question and the answer format stay intact; only the page body
+        is shortened, at token granularity, so the request the model receives
+        always fits ``context_window`` (output budget included).
+        """
+        tokenizer = self._llm_component.get_tokenizer(model_id)
+        if tokenizer is None:
+            logger.warning("No tokenizer available; cannot budget relevance prompt")
+            return None
+
+        context_window = self._llm_component.metadata(model_id).context_window
+        input_budget = (
+            int(context_window * MAX_TOKEN_RATIO) - RELEVANCE_MAX_OUTPUT_TOKENS
+        )
+        if input_budget <= 0:
+            logger.warning(
+                f"Context window {context_window} leaves no input budget for "
+                "relevance checking"
+            )
+            return None
+
+        instruction = self._render_relevance_prompt(query, "")
+        base_tokens = await self._count_tokens(instruction, tokenizer)
+        if base_tokens > input_budget:
+            logger.debug(
+                f"Instructions and question use {base_tokens} tokens, over the "
+                f"{input_budget}-token input budget"
+            )
+            return None
+
+        content_budget = input_budget - base_tokens
+        total_tokens = await self._count_tokens(content, tokenizer)
+
+        if total_tokens <= content_budget:
+            rendered = self._render_relevance_prompt(query, content)
+            if await self._count_tokens(rendered, tokenizer) <= input_budget:
+                return PromptTemplate(template=rendered)
+            # Tokenizers are not additive across joins; fall through and trim.
+
+        attempt_budget = content_budget
+        for _ in range(MAX_SHRINK_ATTEMPTS + 1):
+            if attempt_budget <= 0:
+                return None
+
+            # Reserve room for the truncation notice, which reports what was cut.
+            # If even the notice does not fit, still send the relevant prefix:
+            # the question and the answer format matter more than the notice.
+            marker = self._truncation_marker(attempt_budget, total_tokens)
+            marker_tokens = await self._count_tokens(marker, tokenizer)
+            with_marker = marker_tokens < attempt_budget
+            body_budget = (
+                attempt_budget - marker_tokens if with_marker else attempt_budget
+            )
+
+            body = await self._truncate_content(
+                content, body_budget, total_tokens, tokenizer
+            )
+            if body is None:
+                return None
+
+            kept_tokens = await self._count_tokens(body, tokenizer)
+            fitted_content = body + (
+                self._truncation_marker(kept_tokens, total_tokens)
+                if with_marker
+                else ""
+            )
+            rendered = self._render_relevance_prompt(query, fitted_content)
+            if await self._count_tokens(rendered, tokenizer) <= input_budget:
+                logger.debug(
+                    f"Relevance prompt for {url}: kept {kept_tokens}/{total_tokens} "
+                    f"content tokens within an input budget of {input_budget} "
+                    f"(context window {context_window}, "
+                    f"{RELEVANCE_MAX_OUTPUT_TOKENS} reserved for output)"
+                )
+                return PromptTemplate(template=rendered)
+
+            # Re-measured the whole prompt and it is still over budget (token
+            # boundary effects at the joins); shrink the content and retry.
+            attempt_budget = int(attempt_budget * SHRINK_FACTOR)
+
+        logger.debug(
+            f"Could not fit relevance prompt for {url} into {input_budget} tokens"
+        )
+        return None
+
+    @staticmethod
+    def _render_relevance_prompt(query: str, content: str) -> str:
+        # TODO: Move to jinja2 templates
+        return (
+            "You are an assistant that evaluates whether the provided text "
+            "contains relevant, factual, and useful information to answer the "
+            "question:\n"
+            f'"{query}"\n\n'
+            "Respond with True or False only.\n\n"
+            f"Text to evaluate:\n{content}\n"
+        )
+
+    @staticmethod
+    def _truncation_marker(kept_tokens: int, total_tokens: int) -> str:
+        if kept_tokens >= total_tokens:
+            return ""
+        return TRUNCATION_MARKER.format(kept=kept_tokens, total=total_tokens)
+
+    async def _truncate_content(
+        self,
+        content: str,
+        token_budget: int,
+        total_tokens: int,
+        tokenizer: TokenizerBase,
+    ) -> str | None:
+        """Return the longest token-bounded prefix of ``content``.
+
+        Boundaries are found by measured token counts (not character counts),
+        so dense text such as CJK prose or long URLs cannot overflow the
+        budget. The cut prefers a line break or whitespace boundary within
+        ``BOUNDARY_SNAP_MAX_LOSS`` of the budget so the retained text reads
+        naturally.
+        """
+        if token_budget <= 0 or not content:
+            return None
+
+        if total_tokens <= token_budget:
+            return content
+
+        # Interpolated search for the largest character prefix within budget.
+        # Invariant: content[:low] fits, content[:high] has not been proven to
+        # fit. Each probe measures an exact count (no assumed chars-per-token
+        # ratio) and scales the remaining budget by the density observed at the
+        # current cut, so a handful of probes suffice even for a 1M-char page.
+        # This matters when the tokenizer is remote: one HTTP request per probe.
+        low, high = 0, len(content)
+        tokens_at_low = 0
+        best = 0
+        for _ in range(MAX_TRUNCATION_PROBES):
+            if low >= high:
+                break
+            remaining_tokens = token_budget - tokens_at_low
+            remaining_chars = high - low
+            if remaining_tokens <= 0 or remaining_chars <= 0:
+                break
+            remaining_total = max(total_tokens - tokens_at_low, 1)
+            estimate = low + int(remaining_chars * remaining_tokens / remaining_total)
+            mid = min(high - 1, max(low + 1, estimate))
+            tokens = await self._count_tokens(content[:mid], tokenizer)
+            if tokens <= token_budget:
+                best = mid
+                low = mid
+                tokens_at_low = tokens
+            else:
+                high = mid
+
+        if best <= 0:
+            return None
+
+        prefix = content[:best]
+        window = int(best * BOUNDARY_SNAP_MAX_LOSS)
+        snap_at = max(0, best - window)
+        for separator in ("\n", " "):
+            index = prefix.rfind(separator, snap_at)
+            if index <= 0:
+                continue
+            snapped = content[: index + 1].rstrip()
+            if await self._count_tokens(snapped, tokenizer) <= token_budget:
+                return snapped
+
+        return prefix.rstrip()
+
+    async def _count_tokens(self, text: str, tokenizer: TokenizerBase) -> int:
+        if isinstance(tokenizer, AsyncTokenizerBase):
+            tokenizer_fn = get_async_tokenizer_fn(tokenizer)
+        else:
+            tokenizer_fn = get_tokenizer_fn(tokenizer)
+        return len(await async_tokenizer(text, tokenizer_fn=tokenizer_fn))
 
     async def _summarize_result(
         self, res: WebSearchResult, model_id: str | None = None
