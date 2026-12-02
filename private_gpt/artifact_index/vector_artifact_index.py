@@ -118,6 +118,7 @@ class VectorArtifactIndex(BaseArtifactIndex):
         file_metadata: dict[str, Any] | None = None,
         notify: Callable[[ProgressStatus], None] = lambda x: None,
         use_async: bool = False,
+        pdf_password: str | None = None,
     ) -> list[IngestedDoc]:
         """Populate the vector index for the given artifact.
 
@@ -154,6 +155,7 @@ class VectorArtifactIndex(BaseArtifactIndex):
             file_metadata=file_metadata,
             notify=notify,
             warnings=warnings,
+            pdf_password=pdf_password,
         )
 
         # Step 3. Load index

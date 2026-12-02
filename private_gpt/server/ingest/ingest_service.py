@@ -70,6 +70,7 @@ class IngestService:
         file_metadata: dict[str, Any] | None = None,
         notify: Callable[[ProgressStatus], None] = lambda x: None,
         use_async: bool = False,
+        pdf_password: str | None = None,
     ) -> list[IngestedDoc]:
         """Populate the vector index with the documents in the summary index.
 
@@ -93,6 +94,7 @@ class IngestService:
             file_metadata=file_metadata,
             notify=notify,
             use_async=use_async,
+            pdf_password=pdf_password,
         )
 
     def data_path_from_data(

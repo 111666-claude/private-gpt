@@ -149,6 +149,9 @@ def parse_task(
                 file_metadata=body.ingest_body.metadata,
                 notify=notify,
                 warnings=warnings,
+                # One-time PDF password travels with the task body but is
+                # never copied into metadata, nodes or the task result.
+                pdf_password=body.ingest_body.pdf_password,
             )
         except SystemExit:
             logger.info("Parse task was cancelled, cleaning up")

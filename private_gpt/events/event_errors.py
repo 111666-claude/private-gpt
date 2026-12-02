@@ -163,9 +163,16 @@ class Errors:
     ) -> "Errors.Base":
         if isinstance(exception, Errors.Base):
             return exception
-        error_cls = Errors._EXCEPTION_TO_ERROR.get(
-            type(exception), Errors.InternalServerError
-        )
+        # Exact-type lookup first, then an isinstance walk so that
+        # specialised subclasses (e.g. PDF password errors extending
+        # InvalidFileError) inherit the mapping of their base class.
+        error_cls = Errors._EXCEPTION_TO_ERROR.get(type(exception))
+        if error_cls is None:
+            for exception_type, mapped_error_cls in Errors._EXCEPTION_TO_ERROR.items():
+                if isinstance(exception, exception_type):
+                    error_cls = mapped_error_cls
+                    break
+        error_cls = error_cls or Errors.InternalServerError
         return error_cls(
             str(exception),
             event_code=event_code,

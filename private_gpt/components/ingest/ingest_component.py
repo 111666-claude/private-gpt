@@ -72,6 +72,7 @@ class IngestComponent:
         file_metadata: dict[str, Any] | None,
         notify: Callable[[ProgressStatus], None] = lambda x: None,
         warnings: list[str] | None = None,
+        pdf_password: str | None = None,
     ) -> list[BaseNode]:
         # Calculate if another file was ingested before
         exists, nodes = self.retrieve_ingested_nodes(artifact, collection, file_info)
@@ -86,6 +87,7 @@ class IngestComponent:
             file_metadata=file_metadata,
             notify=notify,
             warnings=warnings,
+            pdf_password=pdf_password,
         )
 
     def retrieve_ingested_nodes(
@@ -165,6 +167,7 @@ class IngestComponent:
         file_metadata: dict[str, Any] | None,
         notify: Callable[[ProgressStatus], None] = lambda x: None,
         warnings: list[str] | None = None,
+        pdf_password: str | None = None,
     ) -> list[BaseNode]:
         """Transform a file into a list of documents.
 
@@ -192,6 +195,7 @@ class IngestComponent:
                 file_metadata=file_metadata,
                 notification=notification,
                 warnings=warnings,
+                pdf_password=pdf_password,
             )
             nodes = result.nodes
 
@@ -266,21 +270,50 @@ class IngestComponent:
                 artifacts=[artifact],
             )
 
-            # 2. Insert nodes
-            inserted_nodes: Sequence[BaseNode] = []
-            if use_async:
-                inserted_nodes = run_sync(
-                    extended_index.ainsert(nodes, notify=notify_publisher)
-                )
-            else:
-                inserted_nodes = extended_index.insert(nodes, notify=notify_publisher)
+            # 2. Insert nodes. If indexing fails midway (embedding or vector
+            #    store error after some batches were written), roll the
+            #    artifact's nodes back so a failed ingestion never leaves a
+            #    partially searchable index behind.
+            try:
+                inserted_nodes: Sequence[BaseNode] = []
+                if use_async:
+                    inserted_nodes = run_sync(
+                        extended_index.ainsert(nodes, notify=notify_publisher)
+                    )
+                else:
+                    inserted_nodes = extended_index.insert(
+                        nodes, notify=notify_publisher
+                    )
 
-            if not inserted_nodes:
-                raise InvalidFileError(
-                    errors=[IngestionLoadErrors.NO_VALID_NODES], warnings=warnings
-                )
+                if not inserted_nodes:
+                    raise InvalidFileError(
+                        errors=[IngestionLoadErrors.NO_VALID_NODES],
+                        warnings=warnings,
+                    )
 
-            index.summary = ArtifactIndexStatus.POPULATED.value
-            index.set_index_id(index_id)
-            index.storage_context.persist(persist_dir=local_data_path / collection)
+                index.summary = ArtifactIndexStatus.POPULATED.value
+                index.set_index_id(index_id)
+                index.storage_context.persist(persist_dir=local_data_path / collection)
+            except Exception:
+                logger.warning(
+                    "Indexing failed for artifact=%s collection=%s; "
+                    "rolling back any partially inserted nodes",
+                    artifact,
+                    collection,
+                    exc_info=True,
+                )
+                try:
+                    self.node_store_component.delete_filtered_nodes(
+                        collection=collection,
+                        artifacts=[artifact],
+                    )
+                except Exception:
+                    logger.exception(
+                        "Rollback of partial nodes failed for artifact=%s "
+                        "collection=%s",
+                        artifact,
+                        collection,
+                    )
+                raise
+
             logger.info("Finished loading index %s with %d nodes", index_id, len(nodes))

@@ -5,7 +5,7 @@ from typing import Annotated, Any, Literal, cast
 from fastapi import APIRouter, Body, Depends, Request
 from fastapi.openapi.models import Example
 from llama_index.core.schema import BaseNode
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from private_gpt.celery.model import Task, TaskStatus
 from private_gpt.components.ingestion.ingestion_scheduler import (
@@ -120,6 +120,56 @@ class IngestBody(BaseModel):
             },
         ],
     )
+    pdf_password: str | None = Field(
+        default=None,
+        repr=False,
+        description=(
+            "One-time password used to unlock a password-protected (encrypted) PDF "
+            "for this ingestion request only. After a successful unlock the PDF is "
+            "parsed, chunked and indexed exactly like an unencrypted PDF, with its "
+            "source/citation metadata preserved. The password is never stored in "
+            "document metadata, logs or asynchronous task results. Omit it for "
+            "non-encrypted files. A wrong password or an unsupported encryption "
+            "method fails the ingestion explicitly without leaving a partial index."
+        ),
+        examples=["correct horse battery staple"],
+    )
+    password: str | None = Field(
+        default=None,
+        repr=False,
+        description=(
+            "Alias for ``pdf_password``: the one-time password used to unlock an "
+            "encrypted PDF for this ingestion request."
+        ),
+        examples=["correct horse battery staple"],
+    )
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_pdf_password(cls, data: Any) -> Any:
+        """Normalize the one-time PDF password across accepted key names.
+
+        ``pdf_password`` is the canonical field threaded through the
+        ingestion pipeline; ``password`` / ``file_password`` /
+        ``pdf_passphrase`` are tolerated as request aliases. The secret is
+        always kept out of ``metadata`` and threaded as a separate
+        parameter, so it never reaches node metadata, logs or task results.
+        """
+        if not isinstance(data, dict):
+            return data
+        password = (
+            data.get("pdf_password")
+            or data.get("password")
+            or data.get("file_password")
+            or data.get("pdf_passphrase")
+        )
+        if password:
+            return {
+                **data,
+                "pdf_password": password,
+                "password": data.get("password") or password,
+            }
+        return data
 
     model_config = {
         "json_schema_extra": {
@@ -689,6 +739,7 @@ def ingest_data_sync(
     data_path: Path,
     service: IngestService,
     metadata: dict[str, Any] | None,
+    pdf_password: str | None = None,
 ) -> IngestResponse:
     """Internal helper function for synchronous document ingestion processing.
 
@@ -706,6 +757,7 @@ def ingest_data_sync(
         artifact=artifact,
         file_data=data_path,
         file_metadata=metadata,
+        pdf_password=pdf_password,
     )
     return IngestResponse(
         object="list",

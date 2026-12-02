@@ -18,6 +18,11 @@ class IngestionValidationErrors(enum.StrEnum):
     SPECIAL_FILE = "zpgt.ingest.special_file.error"
     SPECIAL_ENCRYPTED_FILE = "zpgt.ingest.encrypted_file.error"
 
+    # Password-protected PDFs (one-time password supplied per ingestion)
+    PDF_PASSWORD_REQUIRED = "zpgt.ingest.pdf_password_required.error"
+    PDF_PASSWORD_INCORRECT = "zpgt.ingest.pdf_password_incorrect.error"
+    PDF_ENCRYPTION_UNSUPPORTED = "zpgt.ingest.pdf_encryption_unsupported.error"
+
 
 class IngestionParseErrors(enum.StrEnum):
     # Errors during the parsing process

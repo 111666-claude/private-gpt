@@ -13,6 +13,7 @@ from private_gpt.components.ingest.fake_progress import (
     calculate_validation_timing,
 )
 from private_gpt.components.ingest.ingest_helper import IngestionHelper
+from private_gpt.components.ingest.pdf_decryption import unlock_pdf
 from private_gpt.components.ingest.progress.errors import (
     IngestionLoadErrors,
 )
@@ -114,19 +115,25 @@ class ParseComponent:
         notification: NotifyProtocol | None = None,
         warnings: list[str] | None = None,
         execute_transformations: bool = True,
+        pdf_password: str | None = None,
     ) -> FileParseResult:
-        converted_file = convert_unsupported_file(file_info)
+        # Unlock password-protected PDFs once, before any reader runs. On
+        # success the chain sees an ordinary decrypted PDF; on wrong
+        # password / unsupported encryption this raises before parsing and
+        # therefore before any index write.
+        with unlock_pdf(file_info, pdf_password) as unlocked_file:
+            converted_file = convert_unsupported_file(unlocked_file)
 
-        # 1) Try the reader chain for the original format
-        nodes, resolved_reader = self._try_readers(
-            converted_file,
-            file_metadata,
-            extension=converted_file.extension,
-            preferred_reader=reader_name,
-            notification=notification,
-            warnings=warnings,
-            execute_transformations=execute_transformations,
-        )
+            # 1) Try the reader chain for the original format
+            nodes, resolved_reader = self._try_readers(
+                converted_file,
+                file_metadata,
+                extension=converted_file.extension,
+                preferred_reader=reader_name,
+                notification=notification,
+                warnings=warnings,
+                execute_transformations=execute_transformations,
+            )
 
         if not nodes or not resolved_reader:
             logger.info("No valid nodes found in the file.")

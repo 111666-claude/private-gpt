@@ -188,6 +188,7 @@ class LocalIngestionScheduler(BaseIngestionScheduler):
                     "file_name": content.filename,
                 },
                 warnings=warnings,
+                pdf_password=ingest_body.pdf_password,
             )
 
     def store(self, nodes: list[BaseNode], ingest_body: IngestBody) -> IngestResponse:
@@ -253,6 +254,7 @@ class LocalIngestionScheduler(BaseIngestionScheduler):
                     **(ingest_body.metadata or {}),
                     "file_name": content.filename,
                 },
+                pdf_password=ingest_body.pdf_password,
             )
 
     def bytes_to_text(
@@ -328,6 +330,7 @@ class CeleryIngestionScheduler(BaseIngestionScheduler):
                     "file_name": content.filename,
                 },
                 warnings=warnings,
+                pdf_password=ingest_body.pdf_password,
             )
 
     def parse_async(self, ingest_body: IngestAsyncBody) -> str:
