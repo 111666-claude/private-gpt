@@ -15,9 +15,13 @@ from llama_index.core.base.llms.types import (
 )
 from llama_index.core.llms.llm import ToolSelection
 from llama_index.llms.openai.utils import O1_MODELS  # ty:ignore[unresolved-import]
+from pydantic import Field
 
 from private_gpt.components.llm.custom.structured_mixin import StructuredChatMixin
-from private_gpt.components.llm.models import ReasoningEffort
+from private_gpt.components.llm.models import (
+    ReasoningEffort,
+    is_reasoning_effort_supported,
+)
 from private_gpt.components.model_discovery.url_utils import is_openai_api_base
 from private_gpt.events.models import StopReasonEnum
 
@@ -57,6 +61,10 @@ _CUSTOM_REASONING_EFFORT_MAPPING = {
 
 class PatchedOpenAILLM(StructuredChatMixin, OpenAIBase):  # type: ignore[misc]
     """Patched OpenAI LLM with fixes over the base llama_index implementation."""
+
+    # Effort levels this model is configured to accept. ``None`` keeps the
+    # legacy behaviour where every level is forwarded to the provider.
+    supported_reasoning_efforts: frozenset[ReasoningEffort] | None = Field(default=None)
 
     def _get_aclient(self) -> Any:
         """One async client per event loop instead of one per call.
@@ -232,6 +240,22 @@ class PatchedOpenAILLM(StructuredChatMixin, OpenAIBase):  # type: ignore[misc]
             if isinstance(reasoning_effort, str)
             else reasoning_effort
         )
+        # Defence in depth: the request interceptor rejects unsupported levels
+        # before the model is called, but the same per-model configuration is
+        # enforced here so direct LLM calls follow it as well.
+        if not is_reasoning_effort_supported(
+            reasoning_effort_enum,
+            self.supported_reasoning_efforts,
+        ):
+            supported = (
+                sorted(effort.value for effort in self.supported_reasoning_efforts)
+                if self.supported_reasoning_efforts is not None
+                else []
+            )
+            raise ValueError(
+                f"Model '{self.model}' does not support reasoning effort "
+                f"'{reasoning_effort_enum.value}'. Supported efforts: {supported}"
+            )
         return _CUSTOM_REASONING_EFFORT_MAPPING.get(
             reasoning_effort_enum,
             reasoning_effort_enum.value,

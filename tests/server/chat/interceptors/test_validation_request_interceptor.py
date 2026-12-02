@@ -67,6 +67,7 @@ def _build_model_config(
     support_reasoning: bool | None = True,
     support_image: int | None = None,
     support_audio: int | None = None,
+    reasoning_efforts: list[str] | None = None,
 ) -> LLMModelConfig:
     return LLMModelConfig(
         name="model-x",
@@ -74,6 +75,7 @@ def _build_model_config(
         support_reasoning=support_reasoning,
         support_image=support_image,
         support_audio=support_audio,
+        reasoning_efforts=reasoning_efforts,
     )
 
 
@@ -103,6 +105,7 @@ def _request_with_user_blocks(
     system_prompt: str | None = None,
     use_tools: bool = False,
     enable_reasoning: bool = False,
+    effort: str | None = None,
 ) -> ChatRequest:
     request = ResolvedChatRequest(
         system=ResolvedSystemConfig(
@@ -121,6 +124,8 @@ def _request_with_user_blocks(
             )
         ]
     request.thinking.enabled = enable_reasoning
+    if effort is not None:
+        request.thinking.type = effort
     return request
 
 
@@ -180,6 +185,112 @@ async def test_rejects_reasoning_when_model_does_not_support_it() -> None:
     )
 
     with pytest.raises(Errors.InvalidRequest, match="does not support reasoning"):
+        await _run_interceptor(interceptor, request)
+
+
+@pytest.mark.asyncio
+async def test_rejects_effort_level_not_supported_by_model_before_llm_call() -> None:
+    # Simulated model configured for low/medium only.
+    interceptor = _build_interceptor(
+        metadata=LLMMetadata(
+            is_function_calling_model=True,
+            context_window=4096,
+            num_output=256,
+        ),
+        config=_build_model_config(
+            support_reasoning=True,
+            reasoning_efforts=["low", "medium"],
+        ),
+    )
+    request = _request_with_user_blocks(
+        [TextBlock(text="hello")],
+        enable_reasoning=True,
+        effort="high",
+    )
+
+    with pytest.raises(
+        Errors.InvalidRequest, match="does not support reasoning effort"
+    ):
+        await _run_interceptor(interceptor, request)
+
+    # The model must never be invoked when validation fails.
+    llm = interceptor._llm_component.get_llm.return_value
+    llm.achat.assert_not_called()
+    llm.astream_chat.assert_not_called()
+    llm.chat.assert_not_called()
+    llm.stream_chat.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_rejects_each_unsupported_effort_level() -> None:
+    interceptor = _build_interceptor(
+        metadata=LLMMetadata(
+            is_function_calling_model=True,
+            context_window=4096,
+            num_output=256,
+        ),
+        config=_build_model_config(
+            support_reasoning=True,
+            reasoning_efforts=["low"],
+        ),
+    )
+
+    for unsupported_effort in ("medium", "high", "max", "xhigh"):
+        request = _request_with_user_blocks(
+            [TextBlock(text="hello")],
+            enable_reasoning=True,
+            effort=unsupported_effort,
+        )
+        with pytest.raises(
+            Errors.InvalidRequest,
+            match="does not support reasoning effort",
+        ):
+            await _run_interceptor(interceptor, request)
+
+
+@pytest.mark.asyncio
+async def test_accepts_supported_effort_level_and_reaches_the_model() -> None:
+    interceptor = _build_interceptor(
+        metadata=MultiModalLLMMetadata(
+            is_function_calling_model=True,
+            context_window=4096,
+            num_output=256,
+        ),
+        config=_build_model_config(
+            support_reasoning=True,
+            reasoning_efforts=["low", "medium"],
+        ),
+        tokenizer=DummyTokenizer(),
+    )
+    request = _request_with_user_blocks(
+        [TextBlock(text="hello")],
+        enable_reasoning=True,
+        effort="medium",
+    )
+
+    # No exception: the request is valid for this model.
+    await _run_interceptor(interceptor, request)
+
+
+@pytest.mark.asyncio
+async def test_unconfigured_model_keeps_accepting_every_effort_level() -> None:
+    # Legacy model: support_reasoning=True but no explicit reasoning_efforts.
+    interceptor = _build_interceptor(
+        metadata=MultiModalLLMMetadata(
+            is_function_calling_model=True,
+            context_window=4096,
+            num_output=256,
+        ),
+        config=_build_model_config(support_reasoning=True),
+        tokenizer=DummyTokenizer(),
+    )
+
+    for effort in ("low", "medium", "high", "max", "xhigh"):
+        request = _request_with_user_blocks(
+            [TextBlock(text="hello")],
+            enable_reasoning=True,
+            effort=effort,
+        )
         await _run_interceptor(interceptor, request)
 
 

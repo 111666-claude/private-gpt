@@ -24,6 +24,10 @@ from private_gpt.components.llm.llm_helper import (
     supports_audio,
     supports_images,
 )
+from private_gpt.components.llm.models import (
+    is_reasoning_effort_supported,
+    supported_reasoning_efforts,
+)
 from private_gpt.events.event_errors import Errors
 from private_gpt.utils.tokens import async_tokenizer
 
@@ -65,6 +69,30 @@ class ValidatorRequestInterceptor(ChatRequestLoopInterceptor):
                 f"Model '{model_name}' does not support reasoning, but reasoning is enabled",
                 Errors.Codes.INVALID_REQUEST_REASONING_SUPPORTED_ERROR,
             )
+
+        # Validate that the requested reasoning effort is one the model
+        # actually supports. The same per-model configuration is used by the
+        # capabilities response and the provider parameter conversion.
+        if needs_reasoning and request.thinking.type:
+            if not is_reasoning_effort_supported(
+                request.thinking.type,
+                model_config.reasoning_efforts,
+                support_reasoning=model_config.support_reasoning,
+            ):
+                supported = supported_reasoning_efforts(
+                    model_config.reasoning_efforts,
+                    support_reasoning=model_config.support_reasoning,
+                )
+                supported_values = (
+                    sorted(effort.value for effort in supported)
+                    if supported is not None
+                    else []
+                )
+                raise Errors.InvalidRequest(
+                    f"Model '{model_name}' does not support reasoning effort "
+                    f"'{request.thinking.type}'. Supported efforts: {supported_values}",
+                    Errors.Codes.INVALID_REQUEST_REASONING_EFFORT_ERROR,
+                )
 
         last_user_message = self._last_user_message(
             context.state.input.request.messages

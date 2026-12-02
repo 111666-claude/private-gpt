@@ -11,6 +11,7 @@ from pydantic import (
     model_validator,
 )
 
+from private_gpt.components.llm.models import CONFIGURABLE_REASONING_EFFORTS
 from private_gpt.settings.settings_loader import load_active_settings
 
 
@@ -842,6 +843,16 @@ class LLMModelConfig(BaseModel):
         default=None,
         description="Flag indicating if the model supports reasoning or not.",
     )
+    reasoning_efforts: list[str] | None = Field(
+        default=None,
+        description=(
+            "Reasoning effort levels this model actually supports, e.g. "
+            "['low', 'medium', 'high']. When unset, every level is accepted "
+            "for backwards compatibility; an explicit list restricts the "
+            "advertised capabilities, request validation and provider "
+            "parameter conversion to the listed levels."
+        ),
+    )
     sampling_params: SamplingParams = Field(
         default_factory=lambda: SamplingParams(),
         description="Default sampling parameters for this model",
@@ -867,6 +878,27 @@ class LLMModelConfig(BaseModel):
                 else data["tags"]
             )
         super().__init__(**data)
+        if self.reasoning_efforts is not None:
+            allowed = {effort.value for effort in CONFIGURABLE_REASONING_EFFORTS}
+            invalid = [
+                effort
+                for effort in self.reasoning_efforts
+                if not isinstance(effort, str) or effort.lower() not in allowed
+            ]
+            if invalid:
+                raise ValueError(
+                    f"Invalid reasoning_efforts for model '{self.name}': {invalid}. "
+                    f"Supported values: {sorted(allowed)}"
+                )
+            # Normalize casing and drop duplicates while preserving order.
+            seen: set[str] = set()
+            normalized: list[str] = []
+            for effort in self.reasoning_efforts:
+                value = effort.lower()
+                if value not in seen:
+                    seen.add(value)
+                    normalized.append(value)
+            self.reasoning_efforts = normalized
 
 
 class EmbeddingModelConfig(BaseModel):

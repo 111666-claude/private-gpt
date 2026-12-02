@@ -14,6 +14,10 @@ from private_gpt.chat.input_models import (
     ThinkingTypesOutput,
 )
 from private_gpt.components.llm.llm_component import LLMComponent
+from private_gpt.components.llm.models import (
+    ReasoningEffort,
+    supported_reasoning_efforts,
+)
 from private_gpt.settings.settings import LLMModelConfig, Settings
 
 
@@ -57,6 +61,21 @@ class ModelsService:
         supported = CapabilitySupportOutput(supported=True)
         unsupported = CapabilitySupportOutput(supported=False)
 
+        # The same per-model configuration drives the advertised effort
+        # flags, the request validation and the provider parameter conversion.
+        # Unconfigured models keep the legacy behaviour: every level accepted.
+        allowed_efforts = supported_reasoning_efforts(
+            config.reasoning_efforts,
+            support_reasoning=supports_reasoning,
+        )
+
+        def _effort_support(level: ReasoningEffort) -> CapabilitySupportOutput:
+            if not thinking_enabled:
+                return unsupported
+            if allowed_efforts is None or level in allowed_efforts:
+                return supported
+            return unsupported
+
         return ModelCapabilitiesOutput(
             batch=unsupported,
             citations=CapabilitySupportOutput(
@@ -69,14 +88,13 @@ class ModelsService:
                     enabled=CapabilitySupportOutput(supported=thinking_enabled),
                 ),
             ),
-            # TODO: Change when we can configure the effort per model
             effort=EffortCapabilityOutput(
                 supported=thinking_enabled,
-                low=supported if thinking_enabled else unsupported,
-                medium=supported if thinking_enabled else unsupported,
-                high=supported if thinking_enabled else unsupported,
-                max=supported if thinking_enabled else unsupported,
-                xhigh=supported if thinking_enabled else unsupported,
+                low=_effort_support(ReasoningEffort.LOW),
+                medium=_effort_support(ReasoningEffort.MEDIUM),
+                high=_effort_support(ReasoningEffort.HIGH),
+                max=_effort_support(ReasoningEffort.MAX),
+                xhigh=_effort_support(ReasoningEffort.XHIGH),
             ),
             image_input=CountCapabilitySupportOutput(
                 supported=supports_image_input, maximum=config.support_image or 0

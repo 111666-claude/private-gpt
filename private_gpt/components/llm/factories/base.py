@@ -5,12 +5,26 @@ from typing import Any
 from llama_index.core.llms import LLM
 from pydantic import BaseModel, Field
 
+from private_gpt.components.llm.models import (
+    ReasoningEffort,
+    parse_reasoning_efforts,
+)
 from private_gpt.components.llm.prompt_helper import get_tokenizer
 from private_gpt.components.llm.tokenizers.tokenizer_base import TokenizerBase
 from private_gpt.paths import models_cache_path
 from private_gpt.settings.settings import LLMModelConfig, Settings
 
 logger = logging.getLogger(__name__)
+
+
+def configured_reasoning_efforts(
+    model_config: LLMModelConfig,
+) -> frozenset[ReasoningEffort] | None:
+    """Return the frozenset of supported efforts for an LLM instance, or None.
+
+    ``None`` preserves the legacy behaviour where every effort is accepted.
+    """
+    return parse_reasoning_efforts(model_config.reasoning_efforts)
 
 
 class LLMInstance(BaseModel):

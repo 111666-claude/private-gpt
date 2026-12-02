@@ -99,6 +99,7 @@ models:
   | `support_tools` | Enable function and tool calling. Use the specific tool extra you need, or `private-gpt[tools]` as the bundle fallback. `private-gpt[core]` also includes that bundle. |
   | `tokenizer` | HuggingFace repo ID for exact token counting (for example `Qwen/Qwen3.5-35B-A3B`). Requires `private-gpt[tokenizer-local]` or `private-gpt[core]`. Falls back to a character-based estimate if omitted. |
   | `support_reasoning` | Enable extended thinking or reasoning mode. |
+  | `reasoning_efforts` | Explicit list of reasoning effort levels the model supports, for example `["low", "medium", "high"]`. Leave unset to accept every level (`low`, `medium`, `high`, `max`, `xhigh`) for backwards compatibility. The same list drives the model capabilities response, request validation (unsupported levels are rejected with a 400 before the model is called) and the provider parameter conversion. |
   | `support_image` | Number of images per request the model accepts (`0` = disabled). |
   | `sampling_params.temperature` | Randomness (`0` = deterministic, `1` = more creative). |
   | `sampling_params.top_p` | Nucleus sampling probability mass. |

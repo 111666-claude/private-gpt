@@ -56,6 +56,31 @@ def _capability_count(capability: Any, default_supported: bool) -> int | None:
     return positive_int(maximum) or 1
 
 
+def _discovered_reasoning_efforts(effort: Any) -> list[str] | None:
+    """Extract the supported effort levels from a discovery payload.
+
+    Returns ``None`` when the payload carries no per-level flags, so the model
+    keeps the legacy behaviour of accepting every level.
+    """
+    if effort is None:
+        return None
+
+    levels = ("low", "medium", "high", "max", "xhigh")
+    supported_levels: list[str] = []
+    has_any_flag = False
+    for level in levels:
+        level_capability = getattr(effort, level, None)
+        if level_capability is None and isinstance(effort, Mapping):
+            level_capability = effort.get(level)
+        if level_capability is None:
+            continue
+        has_any_flag = True
+        if _capability_supported(level_capability, default=False):
+            supported_levels.append(level)
+
+    return supported_levels if has_any_flag else None
+
+
 def _check_tokenizer_mode(
     model_info: ModelInfoOutput, tokenizer_mode: str, **kwargs: Any
 ) -> bool:
@@ -185,6 +210,7 @@ def _model_info_to_config(
     supports_tools = DEFAULT_MODELS_VALUES["support_tools"]
     support_image: int | None = DEFAULT_MODELS_VALUES["support_image"]
     support_audio: int | None = DEFAULT_MODELS_VALUES["support_audio"]
+    reasoning_efforts: list[str] | None = None
 
     if capabilities is not None:
         supports_reasoning = _capability_supported(
@@ -195,6 +221,7 @@ def _model_info_to_config(
         )
         support_image = _capability_count(capabilities.image_input, bool(support_image))
         support_audio = _capability_count(capabilities.audio_input, bool(support_audio))
+        reasoning_efforts = _discovered_reasoning_efforts(capabilities.effort)
 
     # Default privateGPT values
     mode = mode or DEFAULT_MODELS_VALUES["mode"]
@@ -222,6 +249,7 @@ def _model_info_to_config(
         support_audio=support_audio,
         support_tools=supports_tools,
         support_reasoning=supports_reasoning,
+        reasoning_efforts=reasoning_efforts,
         sampling_params=sampling_params,
         reasoning_sampling_params=sampling_params,
     )

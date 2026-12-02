@@ -2,7 +2,10 @@ from typing import Any
 
 from llama_index.core.llms import LLM
 
-from private_gpt.components.llm.factories.base import LLMFactory
+from private_gpt.components.llm.factories.base import (
+    LLMFactory,
+    configured_reasoning_efforts,
+)
 from private_gpt.components.llm.prompt_helper import get_prompt_style
 from private_gpt.components.llm.tokenizers.tokenizer_base import TokenizerBase
 from private_gpt.settings.settings import LLMModelConfig, Settings
@@ -63,6 +66,7 @@ class OpenAILikeCompletionsFactory(LLMFactory):
             reuse_client=False,
             logprobs=False,
             is_function_calling_model=bool(model_config.support_tools),
+            supported_reasoning_efforts=configured_reasoning_efforts(model_config),
         )
 
         return llm, model_config.alias

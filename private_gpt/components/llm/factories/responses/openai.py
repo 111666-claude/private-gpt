@@ -2,7 +2,10 @@ from typing import cast
 
 from llama_index.core.llms import LLM
 
-from private_gpt.components.llm.factories.base import LLMFactory
+from private_gpt.components.llm.factories.base import (
+    LLMFactory,
+    configured_reasoning_efforts,
+)
 from private_gpt.components.llm.factories.responses.generic import (
     OpenAIResponsesLLMLoader,
 )
@@ -28,6 +31,7 @@ class OpenAIResponsesFactory(OpenAIResponsesLLMLoader, LLMFactory):
                 model=model_config.name,
                 api_key=self.openai_settings.api_key,
                 api_base=self.openai_settings.api_base or "https://api.openai.com/v1",
+                supported_reasoning_efforts=configured_reasoning_efforts(model_config),
             ),
         )
 

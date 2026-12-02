@@ -2,7 +2,10 @@ from typing import Any, cast
 
 from llama_index.core.llms import LLM
 
-from private_gpt.components.llm.factories.base import LLMFactory
+from private_gpt.components.llm.factories.base import (
+    LLMFactory,
+    configured_reasoning_efforts,
+)
 from private_gpt.components.llm.tokenizers.tokenizer_base import TokenizerBase
 from private_gpt.settings.settings import LLMModelConfig, Settings
 from private_gpt.utils.dependencies import format_missing_dependency_message
@@ -47,6 +50,7 @@ class OpenAILikeResponsesFactory(LLMFactory):
                 context_window=model_config.context_window or None,
                 is_function_calling_model=bool(model_config.support_tools),
                 timeout=float(self.openai_settings.request_timeout or 120),
+                supported_reasoning_efforts=configured_reasoning_efforts(model_config),
             ),
         )
 

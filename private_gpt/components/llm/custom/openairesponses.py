@@ -11,9 +11,13 @@ from llama_index.core.base.llms.types import (
     MessageRole,
     ToolCallBlock,
 )
+from pydantic import Field
 
 from private_gpt.components.llm.custom.structured_mixin import StructuredChatMixin
-from private_gpt.components.llm.models import ReasoningEffort
+from private_gpt.components.llm.models import (
+    ReasoningEffort,
+    is_reasoning_effort_supported,
+)
 from private_gpt.events.models import StopReasonEnum
 
 if TYPE_CHECKING:
@@ -61,6 +65,10 @@ class PatchedOpenAIResponsesLLM(StructuredChatMixin, OpenAIResponsesBase):  # ty
     Adds reasoning, tools, and structured-output support.
     """
 
+    # Effort levels this model is configured to accept. ``None`` keeps the
+    # legacy behaviour where every level is forwarded to the provider.
+    supported_reasoning_efforts: frozenset[ReasoningEffort] | None = Field(default=None)
+
     @staticmethod
     def _build_responses_text_format(structured_outputs: Any) -> dict[str, Any] | None:
         """Convert StructuredOutputsParams to Responses API text.format dict."""
@@ -97,6 +105,23 @@ class PatchedOpenAIResponsesLLM(StructuredChatMixin, OpenAIResponsesBase):  # ty
 
         if effort_enum == ReasoningEffort.NONE:
             return None
+
+        # Defence in depth: the request interceptor rejects unsupported levels
+        # before the model is called, but the same per-model configuration is
+        # enforced here so direct LLM calls follow it as well.
+        if not is_reasoning_effort_supported(
+            effort_enum,
+            self.supported_reasoning_efforts,
+        ):
+            supported = (
+                sorted(effort.value for effort in self.supported_reasoning_efforts)
+                if self.supported_reasoning_efforts is not None
+                else []
+            )
+            raise ValueError(
+                f"Model '{self.model}' does not support reasoning effort "
+                f"'{effort_enum.value}'. Supported efforts: {supported}"
+            )
 
         effort_str = _RESPONSES_REASONING_EFFORT_MAP.get(effort_enum, effort_enum.value)
         return {"effort": effort_str, "summary": "auto"}
