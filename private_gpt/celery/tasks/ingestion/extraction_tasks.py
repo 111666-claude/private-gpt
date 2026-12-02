@@ -1,7 +1,7 @@
 import logging
 from collections.abc import Callable
 from functools import wraps
-from typing import Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from llama_index.core.schema import BaseNode
 
@@ -14,6 +14,9 @@ from private_gpt.components.storage.s3_helper import S3Helper
 from private_gpt.server.ingest.ingest_router import IngestAsyncBody
 from private_gpt.server.utils.artifact_input import UriArtifact
 from private_gpt.settings.settings import settings
+
+if TYPE_CHECKING:
+    from private_gpt.server.ingest.ingest_router import IngestResponse
 
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG if settings().server.debug_mode else logging.INFO)
@@ -142,6 +145,38 @@ def parse_task(
                 file_metadata=body.ingest_body.metadata,
                 notify=notify,
             )
+
+            # Cache short-circuit: if the exact same content+processing
+            # version was already fully indexed, neither the parser nor the
+            # embedding model nor the vector store must be touched. The
+            # store task still runs so the terminal callback fires, but it
+            # performs no write and returns the cached document.
+            cached_node = service.ingest_component.get_cached_ingestion(
+                artifact=body.ingest_body.artifact,
+                collection=body.ingest_body.collection,
+                file_info=file_info,
+            )
+            fingerprint = service.ingest_component.ingestion_fingerprint(file_info)
+            if cached_node is not None:
+                logger.info(
+                    "Artifact %s already ingested with the same content and "
+                    "processing configuration; skipping parse and embedding",
+                    body.ingest_body.artifact,
+                )
+                store_body = IngestAsyncBody(**body.model_dump())
+                store_body.nodes = []
+                store_body.ingestion_fingerprint = fingerprint
+                body.callback = None
+
+                from private_gpt.celery.dispatch import dispatch_task
+
+                store_result = dispatch_task(
+                    task_name=STORE_VECTORS_TASK_NAME,
+                    args=(store_body,),
+                    queue=settings().scheduler.ingestion.celery_queue,
+                )
+                return store_result.task_id
+
             nodes = service.ingest_component.parse_file_into_nodes(
                 artifact=body.ingest_body.artifact,
                 collection=body.ingest_body.collection,
@@ -165,6 +200,9 @@ def parse_task(
     # intermediate notification with the store task-id as raw data.
     store_body = IngestAsyncBody(**body.model_dump())
     store_body.nodes = nodes
+    # Propagate the fingerprint so the store task can re-check the cache
+    # before acquiring the write lock (another task may have finished first).
+    store_body.ingestion_fingerprint = fingerprint
     body.callback = None
 
     from private_gpt.celery.dispatch import dispatch_task
@@ -237,8 +275,6 @@ def store_vectors_task(body: IngestAsyncBody) -> Any:
         )
 
     nodes = body.nodes or []
-    if not nodes:
-        return IngestResponse(object="list", model="private-gpt", data=[])
 
     service = get_global_injector().get(IngestService)
     vector_artifact_index = service._make_vector_artifact_index(
@@ -246,45 +282,123 @@ def store_vectors_task(body: IngestAsyncBody) -> Any:
         artifact=body.ingest_body.artifact,
     )
 
-    from llama_index.core import StorageContext, load_index_from_storage
+    # Serialize concurrent writes for the same artifact. A second task waits
+    # here and then re-checks the cache, so concurrent same-version requests
+    # produce at most one effective embedding/vector write.
+    with service.ingest_component.lock_manager.lock(
+        body.ingest_body.collection, body.ingest_body.artifact
+    ):
+        # A cache hit must take precedence over the empty-nodes short circuit:
+        # a re-ingestion dispatches an empty store task carrying the
+        # fingerprint, and still has to return the previously indexed document.
+        cached_response = _cached_ingestion_response(service, body)
+        if cached_response is not None:
+            logger.info(
+                "Store-vectors task for %s served from the ingestion cache; "
+                "no embedding or vector-store write performed",
+                body.ingest_body.artifact,
+            )
+            return cached_response
 
-    index = load_index_from_storage(
-        index_id=vector_artifact_index.index_id(),
-        storage_context=StorageContext.from_defaults(
-            vector_store=service.vector_store_component.vector_store(
-                body.ingest_body.collection
-            ),
-            index_store=service.node_store_component.index_store(
-                body.ingest_body.collection
-            ),
-        ),
-        embed_model=service.embedding_component.get_embed(),
-        transformations=[],
-        show_progress=False,
-        use_async=False,
-        insert_batch_size=512,
-    )
+        if not nodes:
+            return IngestResponse(object="list", model="private-gpt", data=[])
 
-    try:
-        service.ingest_component.load_index(
-            artifact=body.ingest_body.artifact,
-            collection=body.ingest_body.collection,
-            index=index,
+        from llama_index.core import StorageContext, load_index_from_storage
+
+        index = load_index_from_storage(
             index_id=vector_artifact_index.index_id(),
-            nodes=cast(list[BaseNode], nodes),
-            notify=notify,
-            use_async=settings().data.use_async,
+            storage_context=StorageContext.from_defaults(
+                vector_store=service.vector_store_component.vector_store(
+                    body.ingest_body.collection
+                ),
+                index_store=service.node_store_component.index_store(
+                    body.ingest_body.collection
+                ),
+            ),
+            embed_model=service.embedding_component.get_embed(),
+            transformations=[],
+            show_progress=False,
+            use_async=False,
+            insert_batch_size=512,
         )
-    except SystemExit:
-        logger.info("Store-vectors task was cancelled, cleaning up")
-        service.delete(
-            collection=body.ingest_body.collection,
-            artifact=body.ingest_body.artifact,
-            force=True,
-        )
-        raise
+
+        try:
+            service.ingest_component.load_index(
+                artifact=body.ingest_body.artifact,
+                collection=body.ingest_body.collection,
+                index=index,
+                index_id=vector_artifact_index.index_id(),
+                nodes=cast(list[BaseNode], nodes),
+                notify=notify,
+                use_async=settings().data.use_async,
+            )
+        except SystemExit:
+            logger.info("Store-vectors task was cancelled, cleaning up")
+            service.delete(
+                collection=body.ingest_body.collection,
+                artifact=body.ingest_body.artifact,
+                force=True,
+            )
+            raise
 
     from private_gpt.server.ingest.model import IngestedDoc
+
+    return IngestResponse(
+        object="list",
+        model="private-gpt",
+        data=[IngestedDoc.from_document(nodes[0])],
+    )
+
+
+def _cached_ingestion_response(
+    service: Any, body: IngestAsyncBody
+) -> "IngestResponse | None":
+    """Return the cached ingestion response when a matching version exists.
+
+    Looks up nodes carrying the same combined content+config fingerprint and
+    verifies the vector index is populated. A failed attempt never reaches the
+    populated state and never wrote a fingerprint, so it cannot be served as
+    a fake success.
+    """
+    from llama_index.core.vector_stores import FilterCondition, FilterOperator
+
+    from private_gpt.artifact_index.base_artifact_index import ArtifactIndexStatus
+    from private_gpt.artifact_index.vector_artifact_index import VectorArtifactIndex
+    from private_gpt.components.ingest.metadata_helper import MetadataKeys
+    from private_gpt.server.ingest.ingest_router import IngestResponse
+    from private_gpt.server.ingest.model import IngestedDoc
+
+    fingerprint = body.ingestion_fingerprint
+    if not fingerprint:
+        return None
+
+    nodes = service.node_store_component.filtered_nodes(
+        collection=body.ingest_body.collection,
+        artifacts=[body.ingest_body.artifact],
+        filter_dicts=[
+            {
+                "key": MetadataKeys.INGESTION_FINGERPRINT.value,
+                "value": fingerprint,
+                "operator": FilterOperator.EQ,
+            }
+        ],
+        limit=1,
+        filter_condition=FilterCondition.AND,
+    )
+    if not nodes:
+        return None
+
+    index_store = service.node_store_component.index_store(body.ingest_body.collection)
+    try:
+        index_struct = index_store.get_index_struct(
+            VectorArtifactIndex.index_id_from_artifact(body.ingest_body.artifact)
+        )
+    except Exception:
+        return None
+    if index_struct is None or index_struct.summary != (
+        ArtifactIndexStatus.POPULATED.value
+    ):
+        return None
 
     return IngestResponse(
         object="list",

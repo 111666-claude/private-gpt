@@ -192,45 +192,20 @@ class LocalIngestionScheduler(BaseIngestionScheduler):
 
     def store(self, nodes: list[BaseNode], ingest_body: IngestBody) -> IngestResponse:
         from private_gpt.server.ingest.ingest_router import IngestResponse
-        from private_gpt.server.ingest.model import IngestedDoc
 
         self._ingest_service.initialize_artifact_indices(
             collection=ingest_body.collection,
             artifact=ingest_body.artifact,
         )
-        vector_artifact_index = self._ingest_service._make_vector_artifact_index(
+        ingested = self._ingest_service.store_parsed_nodes(
             collection=ingest_body.collection,
             artifact=ingest_body.artifact,
-        )
-        from llama_index.core import StorageContext, load_index_from_storage
-
-        index = load_index_from_storage(
-            index_id=vector_artifact_index.index_id(),
-            storage_context=StorageContext.from_defaults(
-                vector_store=self._ingest_service.vector_store_component.vector_store(
-                    ingest_body.collection
-                ),
-                index_store=self._ingest_service.node_store_component.index_store(
-                    ingest_body.collection
-                ),
-            ),
-            embed_model=self._ingest_service.embedding_component.get_embed(),
-            transformations=[],
-            show_progress=False,
-            use_async=False,
-            insert_batch_size=512,
-        )
-        self._ingest_service.ingest_component.load_index(
-            artifact=ingest_body.artifact,
-            collection=ingest_body.collection,
-            index=index,
-            index_id=vector_artifact_index.index_id(),
             nodes=nodes,
         )
         return IngestResponse(
             object="list",
             model="private-gpt",
-            data=[IngestedDoc.from_document(nodes[0])] if nodes else [],
+            data=ingested,
         )
 
     def ingest(self, ingest_body: IngestBody) -> IngestResponse:
@@ -354,41 +329,20 @@ class CeleryIngestionScheduler(BaseIngestionScheduler):
     def store(self, nodes: list[BaseNode], ingest_body: IngestBody) -> IngestResponse:
         """Store in-process on the calling side (no worker dispatch)."""
         from private_gpt.server.ingest.ingest_router import IngestResponse
-        from private_gpt.server.ingest.model import IngestedDoc
 
-        vector_artifact_index = self._ingest_service._make_vector_artifact_index(
+        self._ingest_service.initialize_artifact_indices(
             collection=ingest_body.collection,
             artifact=ingest_body.artifact,
         )
-        from llama_index.core import StorageContext, load_index_from_storage
-
-        index = load_index_from_storage(
-            index_id=vector_artifact_index.index_id(),
-            storage_context=StorageContext.from_defaults(
-                vector_store=self._ingest_service.vector_store_component.vector_store(
-                    ingest_body.collection
-                ),
-                index_store=self._ingest_service.node_store_component.index_store(
-                    ingest_body.collection
-                ),
-            ),
-            embed_model=self._ingest_service.embedding_component.get_embed(),
-            transformations=[],
-            show_progress=False,
-            use_async=False,
-            insert_batch_size=512,
-        )
-        self._ingest_service.ingest_component.load_index(
-            artifact=ingest_body.artifact,
+        ingested = self._ingest_service.store_parsed_nodes(
             collection=ingest_body.collection,
-            index=index,
-            index_id=vector_artifact_index.index_id(),
+            artifact=ingest_body.artifact,
             nodes=nodes,
         )
         return IngestResponse(
             object="list",
             model="private-gpt",
-            data=[IngestedDoc.from_document(nodes[0])] if nodes else [],
+            data=ingested,
         )
 
     def store_async(self, ingest_body: IngestAsyncBody) -> str:

@@ -209,10 +209,14 @@ def test_reingest_same_file_and_same_artifact(ingest_helper: IngestHelper) -> No
     )
     assert len(ingest_result.data) == 1
 
+    # Re-ingesting the unchanged artifact with the same processing
+    # configuration returns the already indexed document instead of an empty
+    # payload: the cache hit serves the existing result.
     ingest_result = ingest_helper.ingest_file(
         path, collection=collection, artifact="test.txt"
     )
-    assert len(ingest_result.data) == 0
+    assert len(ingest_result.data) == 1
+    assert ingest_result.data[0].artifact == "test.txt"
 
     # Delete the created temp file
     ingest_helper.delete_file(collection, "test.txt")

@@ -4,7 +4,7 @@ import tempfile
 from collections.abc import Callable, Generator
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, AnyStr, BinaryIO
+from typing import Any, AnyStr, BinaryIO, cast
 
 from injector import inject, singleton
 
@@ -94,6 +94,86 @@ class IngestService:
             notify=notify,
             use_async=use_async,
         )
+
+    def store_parsed_nodes(
+        self,
+        collection: str,
+        artifact: str,
+        nodes: list,
+    ) -> list[IngestedDoc]:
+        """Embed and persist pre-parsed nodes with cache short-circuit.
+
+        Used by the parse/store split ingestion paths (scheduler ``store``
+        and the Celery store task). When the nodes already carry an
+        ingestion fingerprint for which a populated index exists, the stored
+        result is returned without any embedding or vector-store write.
+        """
+        from llama_index.core import StorageContext, load_index_from_storage
+        from llama_index.core.schema import BaseNode
+
+        from private_gpt.components.ingest.metadata_helper import MetadataKeys
+
+        fingerprint: str | None = None
+        if nodes:
+            fingerprint = nodes[0].metadata.get(
+                MetadataKeys.INGESTION_FINGERPRINT.value
+            )
+
+        vector_artifact_index = self._make_vector_artifact_index(collection, artifact)
+
+        with self.ingest_component.lock_manager.lock(collection, artifact):
+            if fingerprint:
+                cached_nodes = self.node_store_component.filtered_nodes(
+                    collection=collection,
+                    artifacts=[artifact],
+                    filter_dicts=[
+                        {
+                            "key": MetadataKeys.INGESTION_FINGERPRINT.value,
+                            "value": fingerprint,
+                        }
+                    ],
+                    limit=1,
+                )
+                if cached_nodes:
+                    index_store = self.node_store_component.index_store(collection)
+                    index_struct = index_store.get_index_struct(
+                        vector_artifact_index.index_id()
+                    )
+                    if (
+                        index_struct is not None
+                        and index_struct.summary == ArtifactIndexStatus.POPULATED.value
+                    ):
+                        logger.info(
+                            "Artifact %s already populated with fingerprint %s; "
+                            "skipping embedding and vector write",
+                            artifact,
+                            fingerprint,
+                        )
+                        return [IngestedDoc.from_document(cached_nodes[0])]
+
+            if not nodes:
+                return []
+
+            index = load_index_from_storage(
+                index_id=vector_artifact_index.index_id(),
+                storage_context=StorageContext.from_defaults(
+                    vector_store=self.vector_store_component.vector_store(collection),
+                    index_store=self.node_store_component.index_store(collection),
+                ),
+                embed_model=self.embedding_component.get_embed(),
+                transformations=[],
+                show_progress=False,
+                use_async=False,
+                insert_batch_size=512,
+            )
+            self.ingest_component.load_index(
+                artifact=artifact,
+                collection=collection,
+                index=index,
+                index_id=vector_artifact_index.index_id(),
+                nodes=cast(list[BaseNode], nodes),
+            )
+            return [IngestedDoc.from_document(nodes[0])]
 
     def data_path_from_data(
         self,

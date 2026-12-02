@@ -16,6 +16,10 @@ from private_gpt.celery.notify import ProgressStatus, notify_progress
 from private_gpt.components.embedding.embedding_component import EmbeddingComponent
 from private_gpt.components.ingest.fake_progress import calculate_parsing_timing
 from private_gpt.components.ingest.ingest_helper import IngestionHelper
+from private_gpt.components.ingest.ingestion_fingerprint import (
+    build_ingestion_fingerprint,
+)
+from private_gpt.components.ingest.ingestion_lock import IngestionLockManager
 from private_gpt.components.ingest.metadata_helper import MetadataChunk, MetadataKeys
 from private_gpt.components.ingest.parse_component import ParseComponent
 from private_gpt.components.ingest.progress.errors import (
@@ -63,6 +67,42 @@ class IngestComponent:
         self._enable_reuse_generated_nodes_before = (
             settings.data.enable_reuse_generated_nodes_before
         )
+        # Serializes concurrent writes to the same (collection, artifact) so
+        # that identical concurrent requests produce a single effective write.
+        self._lock_manager = IngestionLockManager()
+
+    @property
+    def lock_manager(self) -> IngestionLockManager:
+        return self._lock_manager
+
+    def processing_config(self) -> dict[str, Any]:
+        """Snapshot of every setting that affects parsed nodes / embeddings.
+
+        Any change to one of these values changes the processing fingerprint
+        and forces a rebuild even when the file content is identical.
+        """
+        embed_config = self.embedding_component.get_config()
+        # The chunk size is derived from the embedding context window inside
+        # SentenceTreeNodeParser, so capturing the context window captures the
+        # effective splitting configuration.
+        effective_chunk_size = int(embed_config.context_window * 0.9)
+        return {
+            "reader_mode": self.settings.data.reader,
+            "llm_model": self.llm_component.alias,
+            "embedding_model": self.embedding_component.get_alias(),
+            "embedding_context_window": embed_config.context_window,
+            "chunk_size": effective_chunk_size,
+            "chunk_overlap": 0,
+            "enable_vision_fallback": self.settings.data.enable_vision_fallback,
+            "enable_term_extractor": self.settings.data.enable_term_extractor,
+        }
+
+    def ingestion_fingerprint(self, file_info: FileInfo) -> str | None:
+        """Combined content + processing fingerprint for the given file."""
+        return build_ingestion_fingerprint(
+            file_hash=file_info.hash,
+            processing_config=self.processing_config(),
+        )
 
     def parse_file_into_nodes(
         self,
@@ -73,7 +113,8 @@ class IngestComponent:
         notify: Callable[[ProgressStatus], None] = lambda x: None,
         warnings: list[str] | None = None,
     ) -> list[BaseNode]:
-        # Calculate if another file was ingested before
+        # Calculate if another file was ingested before with the same content
+        # AND the same processing configuration.
         exists, nodes = self.retrieve_ingested_nodes(artifact, collection, file_info)
         if exists:
             return nodes or []
@@ -94,19 +135,26 @@ class IngestComponent:
         collection: str,
         file_info: FileInfo,
     ) -> tuple[bool, list[BaseNode] | None]:
-        """Try to find if exists a node with the same hash in the node store."""
-        if not file_info.hash:
+        """Try to find nodes matching the current content+config fingerprint.
+
+        A match requires the exact ingestion fingerprint (content hash and
+        processing configuration). Same content ingested with different
+        chunking/model settings never matches and therefore is rebuilt.
+        """
+        fingerprint = self.ingestion_fingerprint(file_info)
+        if not fingerprint:
             return False, None
 
         filter_dicts = [
             {
-                "key": MetadataKeys.FILE_HASH.value,
-                "value": file_info.hash,
+                "key": MetadataKeys.INGESTION_FINGERPRINT.value,
+                "value": fingerprint,
                 "operator": FilterOperator.EQ,
             }
         ]
 
-        # 1. Try to retrieve nodes from same artifact/collection with the same hash
+        # 1. Try to retrieve nodes from same artifact/collection with the
+        # same fingerprint.
         nodes = self.node_store_component.filtered_nodes(
             collection=collection,
             artifacts=[artifact],
@@ -115,10 +163,15 @@ class IngestComponent:
             filter_condition=FilterCondition.AND,
         )
         if nodes:
-            logger.info("Artifact is already ingested in the node store. Skipping.")
+            logger.info(
+                "Artifact %s is already ingested with the same content and "
+                "processing configuration. Skipping parsing and embedding.",
+                artifact,
+            )
             return True, []
 
-        # 2. Try to retrieve nodes with same hash but different artifact
+        # 2. Try to retrieve nodes with same fingerprint but different
+        # artifact (reuse generated nodes when enabled).
         if self._enable_reuse_generated_nodes_before:
             nodes = self.node_store_component.filtered_nodes(
                 collection=collection,
@@ -127,7 +180,7 @@ class IngestComponent:
             )
             if nodes:
                 logger.info(
-                    "Found existing nodes with the same hash and "
+                    "Found existing nodes with the same fingerprint and "
                     "different artifact in the node store."
                 )
 
@@ -156,6 +209,60 @@ class IngestComponent:
 
         # 3. No nodes found
         return False, None
+
+    def get_cached_ingestion(
+        self,
+        artifact: str,
+        collection: str,
+        file_info: FileInfo,
+    ) -> BaseNode | None:
+        """Return a representative node of a fully cached ingestion.
+
+        Only indexes in the ``POPULATED`` state can serve a cache hit: an
+        ingestion that failed before completing leaves the index in a
+        non-populated state (and never wrote the fingerprint in the first
+        place), so a failed attempt can never produce a fake cache success.
+        """
+        fingerprint = self.ingestion_fingerprint(file_info)
+        if not fingerprint:
+            return None
+
+        filter_dicts = [
+            {
+                "key": MetadataKeys.INGESTION_FINGERPRINT.value,
+                "value": fingerprint,
+                "operator": FilterOperator.EQ,
+            }
+        ]
+        nodes = self.node_store_component.filtered_nodes(
+            collection=collection,
+            artifacts=[artifact],
+            filter_dicts=filter_dicts,
+            limit=1,
+            filter_condition=FilterCondition.AND,
+        )
+        if not nodes:
+            return None
+
+        # The fingerprint is written together with the POPULATED status at the
+        # end of a successful load_index. Verify the index state anyway to
+        # rule out legacy/partial data.
+        from private_gpt.artifact_index.vector_artifact_index import (
+            VectorArtifactIndex,
+        )
+
+        index_store = self.node_store_component.index_store(collection)
+        try:
+            index_struct = index_store.get_index_struct(
+                VectorArtifactIndex.index_id_from_artifact(artifact)
+            )
+        except Exception:
+            return None
+        if index_struct is None or index_struct.summary != (
+            ArtifactIndexStatus.POPULATED.value
+        ):
+            return None
+        return nodes[0]
 
     def transform_file_into_nodes(
         self,
@@ -206,6 +313,11 @@ class IngestComponent:
                     errors=[IngestionParseErrors.PARSING_FAILURE], warnings=warnings
                 )
 
+            # Computed once; stored on every node so a later re-ingestion can
+            # detect both content and processing-config changes. It is only
+            # persisted when load_index completes successfully.
+            fingerprint = self.ingestion_fingerprint(file_info)
+
             for document in nodes:
                 # Store artifact and collection metadata
                 document.metadata[MetadataKeys.ARTIFACT_ID.value] = artifact
@@ -221,8 +333,13 @@ class IngestComponent:
                     document.metadata[MetadataKeys.EMBED_MODEL.value] = embed_model
                 document.metadata.update(file_metadata or {})
 
-                # Store current file hash
+                # Store current file hash and the combined content+processing
+                # fingerprint used for re-ingestion deduplication.
                 document.metadata[MetadataKeys.FILE_HASH.value] = file_info.hash
+                if fingerprint:
+                    document.metadata[MetadataKeys.INGESTION_FINGERPRINT.value] = (
+                        fingerprint
+                    )
 
             IngestionHelper.exclude_metadata(nodes=nodes, file_metadata=file_metadata)
             logger.info(
@@ -247,11 +364,14 @@ class IngestComponent:
             # No nodes to insert
             return
 
-        with notify_progress(
-            notify=notify,
-            status_class=StorageProgressStatus,
-            warnings=warnings,
-        ) as notify_publisher:
+        with (
+            self._lock_manager.lock(collection, artifact),
+            notify_progress(
+                notify=notify,
+                status_class=StorageProgressStatus,
+                warnings=warnings,
+            ) as notify_publisher,
+        ):
             logger.info("Loading index %s with %d nodes", index_id, len(nodes))
             max_context_window = self.embedding_component.get_config().context_window
             extended_index = ExtendIndex(
@@ -280,6 +400,10 @@ class IngestComponent:
                     errors=[IngestionLoadErrors.NO_VALID_NODES], warnings=warnings
                 )
 
+            # 3. Only now, after the vector write succeeded, mark the index as
+            # populated. Fingerprint metadata travelled inside the nodes and
+            # is committed by the same write, so cache hits become possible
+            # only for fully successful ingestions.
             index.summary = ArtifactIndexStatus.POPULATED.value
             index.set_index_id(index_id)
             index.storage_context.persist(persist_dir=local_data_path / collection)

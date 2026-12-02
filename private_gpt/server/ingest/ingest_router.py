@@ -200,6 +200,15 @@ class IngestAsyncBody(BaseCallbackInput):
         default=None,
         description="Parsed nodes produced by parse_task, consumed by store_vectors_task.",
     )
+    ingestion_fingerprint: str | None = Field(
+        default=None,
+        description=(
+            "Combined content+processing fingerprint computed by parse_task "
+            "from the source file. Consumed by store_vectors_task to detect "
+            "that the exact same version was already indexed and skip the "
+            "embedding and vector-store write work."
+        ),
+    )
 
     def __getstate__(self) -> dict[str, Any]:
         """Pickle hook: TreeNode has circular parent/children references.

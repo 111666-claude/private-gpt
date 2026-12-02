@@ -125,6 +125,48 @@ class VectorArtifactIndex(BaseArtifactIndex):
         """
         logger.info("Populating vector index for artifact = %s", self.artifact)
 
+        # Serialize concurrent requests for the same artifact: only the first
+        # one performs the parse/embed/write work; followers observe its
+        # committed fingerprint and return the cached result below.
+        with self.ingest_component.lock_manager.lock(self.collection, self.artifact):
+            return self._populate_locked(
+                file_data=file_data,
+                file_metadata=file_metadata,
+                notify=notify,
+                use_async=use_async,
+            )
+
+    def _populate_locked(
+        self,
+        file_data: Path,
+        file_metadata: dict[str, Any] | None,
+        notify: Callable[[ProgressStatus], None],
+        use_async: bool,
+    ) -> list[IngestedDoc]:
+        # Step 1. Retrieve file information and validate
+        file_info, _, warnings = self.parse_component.load_and_validate_file(
+            file_data=file_data,
+            file_metadata=file_metadata,
+            notify=notify,
+        )
+
+        # Step 2. Cache check: a populated index holding nodes with the same
+        # content+processing fingerprint means the exact same version was
+        # already indexed. Return the existing result without calling the
+        # parser, the embedding model or the vector store write path.
+        cached_node = self.ingest_component.get_cached_ingestion(
+            artifact=self.artifact,
+            collection=self.collection,
+            file_info=file_info,
+        )
+        if cached_node is not None:
+            logger.info(
+                "Artifact %s already indexed with the same content and "
+                "processing configuration; returning cached ingestion",
+                self.artifact,
+            )
+            return [IngestedDoc.from_document(cached_node)]
+
         # Load vector index
         index = load_index_from_storage(
             index_id=self.index_id(),
@@ -139,14 +181,7 @@ class VectorArtifactIndex(BaseArtifactIndex):
 
         logger.info("Populating vector index for artifact = %s", self.artifact)
 
-        # Step 1. Retrieve file information and validate
-        file_info, _, warnings = self.parse_component.load_and_validate_file(
-            file_data=file_data,
-            file_metadata=file_metadata,
-            notify=notify,
-        )
-
-        # Step 2. Parse file into nodes
+        # Step 3. Parse file into nodes
         nodes = self.ingest_component.parse_file_into_nodes(
             artifact=self.artifact,
             collection=self.collection,
@@ -156,7 +191,7 @@ class VectorArtifactIndex(BaseArtifactIndex):
             warnings=warnings,
         )
 
-        # Step 3. Load index
+        # Step 4. Load index
         self.ingest_component.load_index(
             artifact=self.artifact,
             collection=self.collection,

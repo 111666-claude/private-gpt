@@ -9,6 +9,9 @@ class MetadataKeys(enum.StrEnum):
     # General
     COLLECTION = "collection"
     FILE_HASH = "hash"
+    # Combined content + processing-config fingerprint used to skip the
+    # parsing/embedding/writing work when an identical version is re-ingested.
+    INGESTION_FINGERPRINT = "ingestion_fingerprint"
 
     # BE
     ARTIFACT_ID = "artifact_id"
@@ -117,6 +120,12 @@ class MetadataHelper:
         MetadataHelper.exclude_key_metadata(
             node,
             MetadataKeys.FILE_HASH.value,
+            exclude_llm=True,
+            exclude_from_embed=True,
+        )
+        MetadataHelper.exclude_key_metadata(
+            node,
+            MetadataKeys.INGESTION_FINGERPRINT.value,
             exclude_llm=True,
             exclude_from_embed=True,
         )
